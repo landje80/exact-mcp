@@ -7,12 +7,10 @@
     "exact-online-mcp": "dist/index.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "login": "npm run build && node dist/login.js",
+    "login": "node dist/login.js",
     "start": "node dist/index.js",
     "start:http": "node dist/httpApp.js",
-    "test": "node test/booking.test.js",
-    "dev": "tsc -p tsconfig.json --watch"
+    "test": "node test/booking.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
