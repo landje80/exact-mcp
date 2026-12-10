@@ -2,6 +2,7 @@
 "use strict";
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { z } = require("zod");
+const { registerBookingTools } = require("./booking.js");
 
 function toResult(data) {
   return {
@@ -71,7 +72,7 @@ function buildMcpServer(config, client) {
     }
   );
 
-  if (config.allowWrite) {
+  if (config.allowGenericWrite) {
     const writeTool = (method, name, description) => {
       server.tool(
         name,
@@ -190,7 +191,7 @@ function buildMcpServer(config, client) {
     }
   );
 
-  if (config.allowWrite) {
+  if (config.allowGenericWrite) {
     server.tool(
       "create_sales_invoice",
       "Maakt een nieuwe verkoopfactuur aan (POST salesinvoice/SalesInvoices). Onomkeerbaar zodra geboekt — controleer de gegevens goed.",
@@ -240,6 +241,8 @@ function buildMcpServer(config, client) {
       }
     );
   }
+
+  registerBookingTools(server, config, client);
 
   return server;
 }

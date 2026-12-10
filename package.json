@@ -11,6 +11,7 @@
     "login": "npm run build && node dist/login.js",
     "start": "node dist/index.js",
     "start:http": "node dist/httpApp.js",
+    "test": "node test/booking.test.js",
     "dev": "tsc -p tsconfig.json --watch"
   },
   "dependencies": {

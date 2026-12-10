@@ -40,6 +40,8 @@ function loadConfig() {
     baseUrl,
     division: process.env.EXACT_DIVISION || undefined,
     allowWrite: (process.env.ALLOW_WRITE || "false").toLowerCase() === "true",
+    // Ongecontroleerde schrijftools (exact_post/put/delete, create_*): standaard uit.
+    allowGenericWrite: (process.env.ALLOW_GENERIC_WRITE || "false").toLowerCase() === "true",
     tokenStorePath: path.resolve(process.env.TOKEN_STORE_PATH || "./tokens.json"),
     mcpApiKey: process.env.MCP_API_KEY || undefined,
     adminSetupKey: process.env.ADMIN_SETUP_KEY || undefined,

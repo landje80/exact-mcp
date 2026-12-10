@@ -265,3 +265,31 @@ in het App Center wijzigt naar het publieke domein (stap 1 hierboven), werkt
 de lokale login-flow niet meer met diezelfde app-registratie — voor gebruik
 op beide plekken tegelijk heb je twee losse Exact-app-registraties nodig
 (elk met hun eigen Client ID/Secret en `tokens.json`).
+
+## Inkoopfacturen boeken (fase 0-2)
+
+Tools: `find_supplier`, `find_gl_account`, `list_journals`, `list_vat_codes`,
+`suggest_purchase_booking` (alleen lezen), `prepare_purchase_entry` (boekt niets,
+levert een voorbeeld + `draftId`) en `commit_purchase_entry` (boekt echt, alleen
+met `ALLOW_WRITE=true`).
+
+- Elke schrijfactie vraagt `division` en weigert als dat niet de actieve
+  administratie is.
+- `prepare` controleert leverancier, dagboek (type 22), grootboekrekeningen,
+  BTW-codes, dubbel factuurnummer (`YourRef`) en het factuurtotaal.
+- `commit(auto:true)` (zonder mens, bv. via e-mail) wordt door de **server**
+  geweigerd, tenzij de factuur routinematig is: ≥3 eerdere boekingen van die
+  leverancier, zelfde dagboek, zelfde grootboek/BTW-patroon (≥80%) en netto
+  bedrag tussen 0,5× en 1,5× de mediaan. Anders: voorleggen aan een mens.
+- Elke prepare/commit komt in `audit.log`; concepten staan 30 min in `drafts.json`.
+- `exact_post/put/delete` en `create_*` staan standaard **uit**
+  (`ALLOW_GENERIC_WRITE=true` zet ze aan; niet aanbevolen).
+- `npm test` draait de beslislogica (geen Exact nodig).
+
+**Let op:** de webserver serveert bestanden uit de app-map (bv. `package.json`).
+`tokens.json`, `drafts.json` en `audit.log` krijgen rechten 600, maar zet ze
+bij voorkeur buiten de website-map: maak naast `mcp.juvion.nl` een map
+`mcp-data` en zet `TOKEN_STORE_PATH=/var/www/vhosts/juvion.nl/mcp-data/tokens.json`
+(daarna opnieuw inloggen via `/oauth/login`).
+
+`src/` bevat deze module niet; `dist/` is leidend (tsc draait niet op de server).
