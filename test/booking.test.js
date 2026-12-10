@@ -1,7 +1,12 @@
 // Draaien: npm test (in Plesk: "Script uitvoeren" -> test). Geen Exact-verbinding nodig.
 "use strict";
 const assert = require("node:assert/strict");
-const { analyzeHistory, autoEligibility, signature } = require("../dist/booking.js");
+const { analyzeHistory, autoEligibility, signature, vatAmount } = require("../dist/booking.js");
+
+// Exact levert 21% als 0.21 (regressie: eerst werd er nog door 100 gedeeld).
+assert.equal(vatAmount(1.56, 0.21), 0.33);
+assert.equal(vatAmount(100, 0.09), 9);
+assert.equal(vatAmount(50, 0), 0);
 
 const entry = (id, journal = "70 ") => ({ EntryID: id, Journal: journal });
 const line = (id, amount, gl = "gl-energie", vat = "1  ") => ({ EntryID: id, GLAccount: gl, GLAccountCode: "4210", GLAccountDescription: "Energie", VATCode: vat, AmountFC: amount });

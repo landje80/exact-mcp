@@ -29,6 +29,8 @@ const round2 = (n) => Math.round(n * 100) / 100;
 const rows = (data) => data?.d?.results ?? [];
 const strip = ({ __metadata, ...rest }) => rest;
 const trim = (s) => String(s ?? "").trim();
+// Exact geeft BTW-percentages als breuk (0,21 = 21%), niet als 21.
+const vatAmount = (net, rate) => round2(net * rate);
 
 // ---------------------------------------------------------------------------
 // Zuivere logica (getest in test/booking.test.js)
@@ -217,7 +219,7 @@ function registerBookingTools(server, config, client) {
           $filter: "IsBlocked eq false",
           $select: "Code,Description,Percentage,Type,VATTransactionType",
         });
-        return ok(data.map((v) => ({ ...strip(v), Code: trim(v.Code) })));
+        return ok(data.map((v) => ({ ...strip(v), Code: trim(v.Code), Percentage: round2(v.Percentage * 100) })));
       } catch (err) {
         return fail(err);
       }
@@ -298,16 +300,16 @@ function registerBookingTools(server, config, client) {
           });
           const vat = candidates.find((v) => trim(v.Code) === trim(l.vatCode) && !v.IsBlocked);
           if (!vat) throw new Error(`BTW-code '${l.vatCode}' niet gevonden of geblokkeerd.`);
-          if (vat.Type !== "E" && vat.Type !== "B") warnings.push(`BTW-code ${trim(vat.Code)} is niet van het type 'exclusief'; controleer de bedragen.`);
+          if (!["E", "B", "N"].includes(vat.Type)) warnings.push(`BTW-code ${trim(vat.Code)} is niet van het type 'exclusief'; controleer de bedragen.`);
           const net = round2(l.amountExclVat);
           lines.push({
             glAccountId: gl.ID,
             glCode: trim(gl.Code),
             glDescription: gl.Description,
             vatCode: vat.Code,
-            vatPct: vat.Percentage,
+            vatPct: round2(vat.Percentage * 100),
             net,
-            vat: round2((net * vat.Percentage) / 100),
+            vat: vatAmount(net, vat.Percentage),
             description: l.description,
           });
         }
@@ -418,4 +420,4 @@ function registerBookingTools(server, config, client) {
   );
 }
 
-module.exports = { registerBookingTools, analyzeHistory, autoEligibility, signature };
+module.exports = { registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
