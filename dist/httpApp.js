@@ -8,6 +8,7 @@ const { ExactClient } = require("./exactClient.js");
 const { buildMcpServer } = require("./mcpServer.js");
 const { buildAuthorizationUrl, exchangeCodeForTokens } = require("./exactAuth.js");
 const { writeTokens } = require("./tokenStore.js");
+const { saveUpload, MAX_BYTES, UPLOAD_PAGE } = require("./uploads.js");
 
 /**
  * HTTP-variant van de MCP server, bedoeld om 24/7 te draaien (bv. via Plesk
@@ -158,7 +159,20 @@ app.get("/mcp", requireApiKey, (_req, res) => {
   res.status(405).json({ error: "Method not allowed. Gebruik POST voor MCP-requests." });
 });
 
-app.get("/health", (_req, res) => {
+// PDF-upload voor bijlagen bij boekingen (browser of Power Automate).
+app.get("/upload", (_req, res) => {
+  res.type("html").send(UPLOAD_PAGE);
+});
+
+app.post("/upload", requireApiKey, express.raw({ type: "application/pdf", limit: MAX_BYTES }), (req, res) => {
+  try {
+    res.json(saveUpload(config, req.body, req.query.name));
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+app.get("/health",(_req, res) => {
   res.json({ ok: true, mode: config.allowWrite ? "read-write" : "read-only", country: config.country });
 });
 

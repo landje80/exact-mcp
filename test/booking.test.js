@@ -35,4 +35,19 @@ const few = analyzeHistory(entries.slice(0, 2), lines.slice(0, 2));
 assert.equal(autoEligibility(few, same).eligible, false);
 assert.equal(autoEligibility(analyzeHistory([], []), same).eligible, false);
 
+// PDF-opslag: alleen echte PDF's, en een uploadId kan niet naar buiten de map wijzen
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { saveUpload, readUpload } = require("../dist/uploads.js");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-test-"));
+const cfg = { tokenStorePath: path.join(tmp, "tokens.json") };
+const saved = saveUpload(cfg, Buffer.from("%PDF-1.4 test"), "../../factuur 1.pdf");
+assert.equal(saved.fileName, "factuur 1.pdf");
+assert.equal(readUpload(cfg, saved.uploadId).content.toString(), "%PDF-1.4 test");
+assert.throws(() => saveUpload(cfg, Buffer.from("<html>"), "x.pdf"), /geen PDF/);
+assert.throws(() => readUpload(cfg, "../tokens"), /Ongeldig/);
+assert.throws(() => readUpload(cfg, "0000000000000000"), /niet gevonden/);
+fs.rmSync(tmp, { recursive: true, force: true });
+
 console.log("booking tests: ok");

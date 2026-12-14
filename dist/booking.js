@@ -5,7 +5,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { z } = require("zod");
+const { readUpload } = require("./uploads.js");
 
+const PURCHASE_INVOICE_DOCUMENT_TYPE = 20; // documents/DocumentTypes
 const GUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DRAFT_TTL_MS = 30 * 60 * 1000;
@@ -150,6 +152,24 @@ function registerBookingTools(server, config, client) {
     return { analysis: analyzeHistory(entries, lines), truncated: lines.length >= PAGE_SIZE };
   }
 
+  async function createDocument(draft) {
+    const { fileName, content } = readUpload(config, draft.uploadId);
+    const doc = await client.request("POST", "documents/Documents", {
+      body: {
+        Subject: draft.payload.Description,
+        Type: PURCHASE_INVOICE_DOCUMENT_TYPE,
+        Account: draft.payload.Supplier,
+        DocumentDate: draft.payload.EntryDate,
+      },
+    });
+    const id = doc?.d?.ID;
+    if (!id) throw new Error("Exact gaf geen document-ID terug.");
+    await client.request("POST", "documents/DocumentAttachments", {
+      body: { Document: id, FileName: fileName, Attachment: content.toString("base64") },
+    });
+    return id;
+  }
+
   // ------------------------- opzoektools (alleen lezen) -------------------------
 
   server.tool(
@@ -254,6 +274,10 @@ function registerBookingTools(server, config, client) {
       invoiceNumber: z.string().min(1).describe("Factuurnummer van de leverancier (voor dubbelcontrole)."),
       description: z.string().optional().describe("Omschrijving van de boeking."),
       totalInclVat: z.coerce.number().positive().optional().describe("Factuurtotaal incl. BTW volgens de factuur, voor controle."),
+      uploadId: z
+        .string()
+        .optional()
+        .describe("Code van een via /upload aangeleverde factuur-PDF; die wordt bij het boeken als bijlage gekoppeld. Alleen invullen als de gebruiker (of de e-mailflow) deze code heeft gegeven."),
       lines: z
         .array(
           z.object({
@@ -282,6 +306,8 @@ function registerBookingTools(server, config, client) {
 
         const dup = await findDuplicate(a.supplierId, a.invoiceNumber);
         if (dup) throw new Error(`Factuur ${a.invoiceNumber} van ${supplier.Name} is al geboekt (boekstuk ${dup.EntryNumber}).`);
+
+        const attachment = a.uploadId ? readUpload(config, a.uploadId).fileName : null;
 
         const warnings = [];
         if (!supplier.IsSupplier) warnings.push("Deze relatie is in Exact niet als leverancier gemarkeerd.");
@@ -357,13 +383,14 @@ function registerBookingTools(server, config, client) {
           dueDate: a.dueDate ?? null,
           lines: lines.map((l) => ({ gl: `${l.glCode} ${l.glDescription}`, net: l.net, vat: `${l.vatPct}% = ${l.vat}` })),
           totals: { net, vat, gross },
+          attachment,
           warnings,
           autoEligible: auto.eligible,
           autoBlockedBecause: auto.reasons,
           expiresInMinutes: DRAFT_TTL_MS / 60000,
         };
         const drafts = loadDrafts();
-        drafts[draftId] = { division: a.division, payload, autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
+        drafts[draftId] = { division: a.division, payload, uploadId: a.uploadId,autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
         saveDrafts(drafts);
         audit({ event: "prepare", division: a.division, draftId, supplier: supplier.Name, invoiceNumber: a.invoiceNumber, gross });
         return ok(preview);
@@ -399,7 +426,13 @@ function registerBookingTools(server, config, client) {
         audit({ event: "commit-start", division, draftId, auto: !!auto, payload: draft.payload }); // faalt dit, dan wordt er niet geboekt
         let res;
         try {
-          res = await client.request("POST", "purchaseentry/PurchaseEntries", { body: draft.payload });
+          // Eerst de PDF, dan de boeking: zo ontstaat er nooit een boeking zonder bijlage.
+          if (draft.uploadId && !draft.documentId) {
+            draft.documentId = await createDocument(draft);
+            saveDrafts(drafts); // bij een mislukte boeking niet nogmaals uploaden
+          }
+          const body = draft.documentId ? { ...draft.payload, Document: draft.documentId } : draft.payload;
+          res = await client.request("POST", "purchaseentry/PurchaseEntries", { body });
         } catch (err) {
           audit({ event: "commit-failed", draftId, error: String(err.message).slice(0, 500) });
           throw err;

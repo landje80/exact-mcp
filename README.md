@@ -293,3 +293,17 @@ bij voorkeur buiten de website-map: maak naast `mcp.juvion.nl` een map
 (daarna opnieuw inloggen via `/oauth/login`).
 
 `src/` bevat deze module niet; `dist/` is leidend (tsc draait niet op de server).
+
+## PDF bij een boeking
+
+1. Lever de PDF aan: in de browser via `https://mcp.juvion.nl/upload` (met de
+   `MCP_API_KEY`), of vanuit een flow:
+   `POST /upload?name=factuur.pdf`, headers `X-API-Key` en
+   `Content-Type: application/pdf`, body = het bestand (max 10 MB).
+2. Je krijgt een `uploadId` (24 uur geldig).
+3. Geef dat mee aan `prepare_purchase_entry`. Bij `commit` maakt de server een
+   document (type 20, inkoopfactuur) met de PDF als bijlage en koppelt dat aan de
+   boeking.
+
+Geeft Exact 401/403 op `documents/...`, controleer dan of je app-registratie
+rechten heeft voor documenten en log opnieuw in.
