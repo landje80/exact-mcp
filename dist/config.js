@@ -45,6 +45,15 @@ function loadConfig() {
     tokenStorePath: path.resolve(process.env.TOKEN_STORE_PATH || "./tokens.json"),
     mcpApiKey: process.env.MCP_API_KEY || undefined,
     adminSetupKey: process.env.ADMIN_SETUP_KEY || undefined,
+    // Bonnetjes-app (receipts.js). Ontbreekt iets, dan staan die routes uit.
+    receipts: {
+      appOrigin: process.env.APP_ORIGIN || "",
+      tenantId: process.env.ENTRA_TENANT_ID || "",
+      clientId: process.env.ENTRA_CLIENT_ID || "",
+      allowedUsers: (process.env.ALLOWED_USERS || "").toLowerCase().split(",").map((s) => s.trim()).filter(Boolean),
+      anthropicApiKey: process.env.ANTHROPIC_API_KEY || "",
+      model: process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5",
+    },
   };
 }
 

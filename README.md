@@ -307,3 +307,16 @@ bij voorkeur buiten de website-map: maak naast `mcp.juvion.nl` een map
 
 Geeft Exact 401/403 op `documents/...`, controleer dan of je app-registratie
 rechten heeft voor documenten en log opnieuw in.
+
+## Bonnetjes-app (boeken vanuit een foto of PDF)
+
+`dist/receipts.js` levert `/api` voor https://bonnetjes.apps.juvion.nl:
+`GET /api/divisions`, `GET /api/suppliers`, `POST /api/receipts` (bon uitlezen
+met Claude en een voorstel maken) en `POST /api/book` (boeken met bijlage).
+
+- Toegang: Microsoft ID-token van de app; alleen `ALLOWED_USERS`.
+- Nodig: `APP_ORIGIN`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ALLOWED_USERS`,
+  `ANTHROPIC_API_KEY` (optioneel `ANTHROPIC_MODEL`). Ontbreekt er een, dan staan
+  deze routes uit.
+- De app kiest per boeking de administratie; de actieve administratie van
+  Copilot verandert niet.

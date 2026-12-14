@@ -9,6 +9,7 @@ const { buildMcpServer } = require("./mcpServer.js");
 const { buildAuthorizationUrl, exchangeCodeForTokens } = require("./exactAuth.js");
 const { writeTokens } = require("./tokenStore.js");
 const { saveUpload, MAX_BYTES, UPLOAD_PAGE } = require("./uploads.js");
+const { registerReceiptRoutes } = require("./receipts.js");
 
 /**
  * HTTP-variant van de MCP server, bedoeld om 24/7 te draaien (bv. via Plesk
@@ -172,7 +173,9 @@ app.post("/upload", requireApiKey, express.raw({ type: "application/pdf", limit:
   }
 });
 
-app.get("/health",(_req, res) => {
+registerReceiptRoutes(app, config, client);
+
+app.get("/health", (_req, res) => {
   res.json({ ok: true, mode: config.allowWrite ? "read-write" : "read-only", country: config.country });
 });
 

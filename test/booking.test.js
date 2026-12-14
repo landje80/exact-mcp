@@ -45,9 +45,23 @@ const cfg = { tokenStorePath: path.join(tmp, "tokens.json") };
 const saved = saveUpload(cfg, Buffer.from("%PDF-1.4 test"), "../../factuur 1.pdf");
 assert.equal(saved.fileName, "factuur 1.pdf");
 assert.equal(readUpload(cfg, saved.uploadId).content.toString(), "%PDF-1.4 test");
-assert.throws(() => saveUpload(cfg, Buffer.from("<html>"), "x.pdf"), /geen PDF/);
+assert.throws(() => saveUpload(cfg, Buffer.from("<html>"), "x.pdf"), /geen PDF- of afbeeldingsbestand/);
 assert.throws(() => readUpload(cfg, "../tokens"), /Ongeldig/);
 assert.throws(() => readUpload(cfg, "0000000000000000"), /niet gevonden/);
 fs.rmSync(tmp, { recursive: true, force: true });
+
+// Bonnetjes-voorstel: factuurnummer, crediteur zoeken, historie overnemen
+const { fallbackInvoiceNumber, supplierSearchTerm, applyHistory } = require("../dist/receipts.js");
+assert.equal(fallbackInvoiceNumber("2026-12-09", 1.89), "BON-20261209-189");
+assert.equal(supplierSearchTerm("De Restaurant Smaak B.V."), "Smaak");
+assert.equal(supplierSearchTerm(""), "");
+const vats = [{ code: "2", pct: 21 }, { code: "9", pct: 21 }, { code: "09", pct: 9 }];
+const usual = { count: 3, usualLines: [{ glAccountId: "gl-usual", vatCode: "2" }] };
+const [same21, low] = applyHistory([{ glAccountId: "x", vatCode: "9" }, { glAccountId: "y", vatCode: "09" }], usual, vats);
+assert.equal(same21.glAccountId, "gl-usual");
+assert.equal(same21.vatCode, "2");
+assert.equal(low.vatCode, "09"); // ander tarief: btw-code van de bon houden
+assert.deepEqual(applyHistory([{ glAccountId: "x" }], { count: 0, usualLines: [] }, vats), [{ glAccountId: "x" }]);
+assert.ok(require("jose").jwtVerify, "jose is geinstalleerd");
 
 console.log("booking tests: ok");

@@ -10,10 +10,19 @@ const UPLOAD_ID = /^[0-9a-f]{16}$/;
 
 const uploadDir = (config) => path.join(path.dirname(config.tokenStorePath), "uploads");
 
+// Herken het type aan de eerste bytes, niet aan wat de afzender beweert.
+function mediaType(buffer) {
+  if (!Buffer.isBuffer(buffer)) return null;
+  if (buffer.subarray(0, 5).toString() === "%PDF-") return "application/pdf";
+  if (buffer.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return "image/jpeg";
+  if (buffer.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))) return "image/png";
+  if (buffer.subarray(0, 4).toString() === "RIFF" && buffer.subarray(8, 12).toString() === "WEBP") return "image/webp";
+  return null;
+}
+
 function saveUpload(config, buffer, fileName) {
-  if (!Buffer.isBuffer(buffer) || buffer.subarray(0, 5).toString() !== "%PDF-") {
-    throw new Error("Dit is geen PDF-bestand.");
-  }
+  const type = mediaType(buffer);
+  if (!type) throw new Error("Dit is geen PDF- of afbeeldingsbestand (JPG, PNG, WebP).");
   const dir = uploadDir(config);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const f of fs.readdirSync(dir)) {
@@ -21,9 +30,9 @@ function saveUpload(config, buffer, fileName) {
     if (Date.now() - fs.statSync(p).mtimeMs > TTL_MS) fs.unlinkSync(p);
   }
   const uploadId = crypto.randomBytes(8).toString("hex");
-  const name = path.basename(String(fileName || "factuur.pdf")).replace(/[^\w.\- ()]/g, "_").slice(-100);
+  const name = path.basename(String(fileName || "bon")).replace(/[^\w.\- ()]/g, "_").slice(-100);
   fs.writeFileSync(path.join(dir, `${uploadId}.pdf`), buffer, { mode: 0o600 });
-  fs.writeFileSync(path.join(dir, `${uploadId}.json`), JSON.stringify({ fileName: name }), { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, `${uploadId}.json`), JSON.stringify({ fileName: name, mediaType: type }), { mode: 0o600 });
   return { uploadId, fileName: name, bytes: buffer.length };
 }
 
@@ -31,8 +40,8 @@ function readUpload(config, uploadId) {
   if (!UPLOAD_ID.test(uploadId)) throw new Error(`Ongeldig uploadId: ${uploadId}`);
   const dir = uploadDir(config);
   try {
-    const { fileName } = JSON.parse(fs.readFileSync(path.join(dir, `${uploadId}.json`), "utf-8"));
-    return { fileName, content: fs.readFileSync(path.join(dir, `${uploadId}.pdf`)) };
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, `${uploadId}.json`), "utf-8"));
+    return { fileName: meta.fileName, mediaType: meta.mediaType || "application/pdf", content: fs.readFileSync(path.join(dir, `${uploadId}.pdf`)) };
   } catch {
     throw new Error(`Upload ${uploadId} niet gevonden of verlopen (24 uur). Upload de PDF opnieuw.`);
   }

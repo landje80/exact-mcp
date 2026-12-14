@@ -169,7 +169,11 @@ class ExactClient {
   async request(method, resourcePath, opts = {}) {
     const accessToken = await this.ensureAccessToken();
 
-    const divisionSegment = opts.skipDivision ? "" : `/${await this.getDivision()}`;
+    // opts.division: expliciete administratie (web-app), anders de actieve.
+    if (opts.division !== undefined && !/^\d+$/.test(String(opts.division))) {
+      throw new Error(`Ongeldige administratie: ${opts.division}`);
+    }
+    const divisionSegment = opts.skipDivision ? "" : `/${opts.division ?? (await this.getDivision())}`;
     const base = `${this.config.baseUrl}/api/v1${divisionSegment}`;
 
     const url = new URL(`${base}/${resourcePath.replace(/^\/+/, "")}`);

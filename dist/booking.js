@@ -98,7 +98,8 @@ function autoEligibility(a, draft, truncated = false) {
 
 // ---------------------------------------------------------------------------
 
-function registerBookingTools(server, config, client) {
+/** Kern van opzoeken en boeken; gebruikt door de MCP-tools en door de bonnetjes-app (receipts.js). */
+function createBooking(config, client) {
   const dir = path.dirname(config.tokenStorePath);
   const draftsFile = path.join(dir, "drafts.json");
   const auditFile = path.join(dir, "audit.log");
@@ -119,7 +120,7 @@ function registerBookingTools(server, config, client) {
     fs.writeFileSync(draftsFile, JSON.stringify(drafts), { mode: 0o600 });
   };
 
-  const get = (resource, query) => client.request("GET", resource, { query }).then(rows);
+  const get = (resource, query, division) => client.request("GET", resource, { query, division }).then(rows);
 
   async function assertDivision(division) {
     const active = String(await client.getDivision());
@@ -128,33 +129,34 @@ function registerBookingTools(server, config, client) {
     }
   }
 
-  async function findDuplicate(supplierId, invoiceNumber) {
+  async function findDuplicate(supplierId, invoiceNumber, division) {
     const [dup] = await get("purchaseentry/PurchaseEntries", {
       $filter: `Supplier eq guid'${guid(supplierId)}' and YourRef eq '${quote(invoiceNumber)}'`,
       $top: 1,
       $select: "EntryID,EntryNumber,EntryDate",
-    });
+    }, division);
     return dup;
   }
 
-  async function history(supplierId) {
+  async function history(supplierId, division) {
     const entries = await get("purchaseentry/PurchaseEntries", {
       $filter: `Supplier eq guid'${guid(supplierId)}'`,
       $orderby: "EntryDate desc",
       $top: 10,
       $select: "EntryID,Journal,EntryDate",
-    });
+    }, division);
     if (!entries.length) return { analysis: analyzeHistory([], []), truncated: false };
     const lines = await get("purchaseentry/PurchaseEntryLines", {
       $filter: entries.map((e) => `EntryID eq guid'${e.EntryID}'`).join(" or "),
       $select: "EntryID,GLAccount,GLAccountCode,GLAccountDescription,VATCode,AmountFC",
-    });
+    }, division);
     return { analysis: analyzeHistory(entries, lines), truncated: lines.length >= PAGE_SIZE };
   }
 
   async function createDocument(draft) {
     const { fileName, content } = readUpload(config, draft.uploadId);
     const doc = await client.request("POST", "documents/Documents", {
+      division: draft.division,
       body: {
         Subject: draft.payload.Description,
         Type: PURCHASE_INVOICE_DOCUMENT_TYPE,
@@ -165,10 +167,160 @@ function registerBookingTools(server, config, client) {
     const id = doc?.d?.ID;
     if (!id) throw new Error("Exact gaf geen document-ID terug.");
     await client.request("POST", "documents/DocumentAttachments", {
+      division: draft.division,
       body: { Document: id, FileName: fileName, Attachment: content.toString("base64") },
     });
     return id;
   }
+
+  /** Controleert alles en bewaart een concept; boekt niets. */
+  async function prepare(a) {
+    const [supplier] = await get("crm/Accounts", {
+      $filter: `ID eq guid'${guid(a.supplierId)}'`,
+      $select: "ID,Name,IsSupplier",
+    }, a.division);
+    if (!supplier) throw new Error("Leverancier niet gevonden in deze administratie.");
+
+    const journals = await get("financial/Journals", { $filter: "Type eq 22", $select: "Code,Description,IsBlocked" }, a.division);
+    const journal = journals.find((j) => trim(j.Code) === trim(a.journal));
+    if (!journal || journal.IsBlocked) {
+      throw new Error(`Inkoopdagboek '${a.journal}' niet gevonden of geblokkeerd. Beschikbaar: ${journals.map((j) => trim(j.Code)).join(", ")}`);
+    }
+
+    const dup = await findDuplicate(a.supplierId, a.invoiceNumber, a.division);
+    if (dup) throw new Error(`Factuur ${a.invoiceNumber} van ${supplier.Name} is al geboekt (boekstuk ${dup.EntryNumber}).`);
+
+    const attachment = a.uploadId ? readUpload(config, a.uploadId).fileName : null;
+
+    const warnings = [];
+    if (!supplier.IsSupplier) warnings.push("Deze relatie is in Exact niet als leverancier gemarkeerd.");
+
+    const lines = [];
+    for (const l of a.lines) {
+      const [gl] = await get("financial/GLAccounts", {
+        $filter: `ID eq guid'${guid(l.glAccountId)}'`,
+        $select: "ID,Code,Description,BalanceType",
+      }, a.division);
+      if (!gl) throw new Error(`Grootboekrekening ${l.glAccountId} niet gevonden.`);
+      if (gl.BalanceType === "B") warnings.push(`Rekening ${trim(gl.Code)} is een balansrekening; controleer of dat bedoeld is.`);
+      const candidates = await get("vat/VATCodes", {
+        $filter: `startswith(Code,'${quote(trim(l.vatCode))}') eq true`,
+        $select: "Code,Percentage,Type,IsBlocked",
+      }, a.division);
+      const vat = candidates.find((v) => trim(v.Code) === trim(l.vatCode) && !v.IsBlocked);
+      if (!vat) throw new Error(`BTW-code '${l.vatCode}' niet gevonden of geblokkeerd.`);
+      if (!["E", "B", "N"].includes(vat.Type)) warnings.push(`BTW-code ${trim(vat.Code)} is niet van het type 'exclusief'; controleer de bedragen.`);
+      const net = round2(l.amountExclVat);
+      lines.push({
+        glAccountId: gl.ID,
+        glCode: trim(gl.Code),
+        glDescription: gl.Description,
+        vatCode: vat.Code,
+        vatPct: round2(vat.Percentage * 100),
+        net,
+        vat: vatAmount(net, vat.Percentage),
+        description: l.description,
+      });
+    }
+
+    const net = round2(lines.reduce((s, l) => s + l.net, 0));
+    const vat = round2(lines.reduce((s, l) => s + l.vat, 0));
+    const gross = round2(net + vat);
+    if (a.totalInclVat !== undefined) {
+      const diff = round2(gross - a.totalInclVat);
+      if (Math.abs(diff) > 0.05) throw new Error(`Berekend totaal ${gross} wijkt ${diff} af van het factuurtotaal ${a.totalInclVat}. Controleer bedragen en BTW-codes.`);
+      if (diff !== 0) warnings.push(`Afrondingsverschil ${diff} t.o.v. het factuurtotaal; Exact berekent de BTW zelf.`);
+    }
+
+    const { analysis, truncated } = await history(a.supplierId, a.division);
+    const auto = autoEligibility(
+      analysis,
+      { journal: trim(journal.Code), sig: signature(lines.map((l) => ({ gl: l.glAccountId, vat: l.vatCode }))), net },
+      truncated
+    );
+
+    const description = (a.description ?? `${supplier.Name} ${a.invoiceNumber}`).slice(0, 60);
+    const payload = {
+      Journal: journal.Code,
+      Supplier: a.supplierId,
+      EntryDate: `${a.invoiceDate}T00:00:00`,
+      ...(a.dueDate && { DueDate: `${a.dueDate}T00:00:00` }),
+      Description: description,
+      YourRef: a.invoiceNumber,
+      PurchaseEntryLines: lines.map((l) => ({
+        GLAccount: l.glAccountId,
+        AmountFC: l.net,
+        VATCode: l.vatCode,
+        Description: (l.description ?? description).slice(0, 60),
+      })),
+    };
+
+    const draftId = crypto.randomBytes(4).toString("hex");
+    const preview = {
+      draftId,
+      division: a.division,
+      supplier: supplier.Name,
+      journal: `${trim(journal.Code)} ${journal.Description}`,
+      invoiceNumber: a.invoiceNumber,
+      invoiceDate: a.invoiceDate,
+      dueDate: a.dueDate ?? null,
+      lines: lines.map((l) => ({ gl: `${l.glCode} ${l.glDescription}`, net: l.net, vat: `${l.vatPct}% = ${l.vat}` })),
+      totals: { net, vat, gross },
+      attachment,
+      warnings,
+      autoEligible: auto.eligible,
+      autoBlockedBecause: auto.reasons,
+      expiresInMinutes: DRAFT_TTL_MS / 60000,
+    };
+    const drafts = loadDrafts();
+    drafts[draftId] = { division: a.division, payload, uploadId: a.uploadId, autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
+    saveDrafts(drafts);
+    audit({ event: "prepare", by: a.by, division: a.division, draftId, supplier: supplier.Name, invoiceNumber: a.invoiceNumber, gross });
+    return preview;
+  }
+
+  /** Boekt een eerder voorbereid concept. */
+  async function commit({ draftId, division, auto, by }) {
+    if (!config.allowWrite) throw new Error("Schrijven staat uit (ALLOW_WRITE).");
+    const drafts = loadDrafts();
+    const draft = drafts[draftId];
+    if (!draft || draft.expiresAt < Date.now()) throw new Error("Voorbeeld niet gevonden of verlopen. Bereid de boeking opnieuw voor.");
+    if (String(draft.division) !== String(division)) throw new Error(`Voorbeeld is voor administratie ${draft.division}, niet ${division}.`);
+    if (auto && !draft.autoEligible) {
+      throw new Error(`Niet geschikt voor automatisch boeken: ${draft.autoReasons.join("; ")}. Leg het voorbeeld aan de gebruiker voor.`);
+    }
+    const dup = await findDuplicate(draft.payload.Supplier, draft.payload.YourRef, division);
+    if (dup) throw new Error(`Factuur ${draft.payload.YourRef} is inmiddels al geboekt (boekstuk ${dup.EntryNumber}).`);
+
+    audit({ event: "commit-start", by, division, draftId, auto: !!auto, payload: draft.payload }); // faalt dit, dan wordt er niet geboekt
+    let res;
+    try {
+      // Eerst de PDF, dan de boeking: zo ontstaat er nooit een boeking zonder bijlage.
+      if (draft.uploadId && !draft.documentId) {
+        draft.documentId = await createDocument(draft);
+        saveDrafts(drafts); // bij een mislukte boeking niet nogmaals uploaden
+      }
+      const body = draft.documentId ? { ...draft.payload, Document: draft.documentId } : draft.payload;
+      res = await client.request("POST", "purchaseentry/PurchaseEntries", { body, division });
+    } catch (err) {
+      audit({ event: "commit-failed", draftId, error: String(err.message).slice(0, 500) });
+      throw err;
+    }
+    delete drafts[draftId];
+    saveDrafts(drafts);
+    const created = res?.d ?? {};
+    try {
+      audit({ event: "commit-done", draftId, entryId: created.EntryID, entryNumber: created.EntryNumber });
+    } catch {
+      // De boeking is gelukt; een mislukte logregel mag dat niet verbergen.
+    }
+    return { booked: true, entryId: created.EntryID, entryNumber: created.EntryNumber, supplier: draft.preview.supplier, totals: draft.preview.totals };
+  }
+
+  return { get, history, prepare, commit, assertDivision };
+}
+function registerBookingTools(server, config, client) {
+  const { get, history, prepare, commit, assertDivision } = createBooking(config, client);
 
   // ------------------------- opzoektools (alleen lezen) -------------------------
 
@@ -292,108 +444,7 @@ function registerBookingTools(server, config, client) {
     async (a) => {
       try {
         await assertDivision(a.division);
-        const [supplier] = await get("crm/Accounts", {
-          $filter: `ID eq guid'${guid(a.supplierId)}'`,
-          $select: "ID,Name,IsSupplier",
-        });
-        if (!supplier) throw new Error("Leverancier niet gevonden in deze administratie.");
-
-        const journals = await get("financial/Journals", { $filter: "Type eq 22", $select: "Code,Description,IsBlocked" });
-        const journal = journals.find((j) => trim(j.Code) === trim(a.journal));
-        if (!journal || journal.IsBlocked) {
-          throw new Error(`Inkoopdagboek '${a.journal}' niet gevonden of geblokkeerd. Beschikbaar: ${journals.map((j) => trim(j.Code)).join(", ")}`);
-        }
-
-        const dup = await findDuplicate(a.supplierId, a.invoiceNumber);
-        if (dup) throw new Error(`Factuur ${a.invoiceNumber} van ${supplier.Name} is al geboekt (boekstuk ${dup.EntryNumber}).`);
-
-        const attachment = a.uploadId ? readUpload(config, a.uploadId).fileName : null;
-
-        const warnings = [];
-        if (!supplier.IsSupplier) warnings.push("Deze relatie is in Exact niet als leverancier gemarkeerd.");
-
-        const lines = [];
-        for (const l of a.lines) {
-          const [gl] = await get("financial/GLAccounts", {
-            $filter: `ID eq guid'${guid(l.glAccountId)}'`,
-            $select: "ID,Code,Description,BalanceType",
-          });
-          if (!gl) throw new Error(`Grootboekrekening ${l.glAccountId} niet gevonden.`);
-          if (gl.BalanceType === "B") warnings.push(`Rekening ${trim(gl.Code)} is een balansrekening; controleer of dat bedoeld is.`);
-          const candidates = await get("vat/VATCodes", {
-            $filter: `startswith(Code,'${quote(trim(l.vatCode))}') eq true`,
-            $select: "Code,Percentage,Type,IsBlocked",
-          });
-          const vat = candidates.find((v) => trim(v.Code) === trim(l.vatCode) && !v.IsBlocked);
-          if (!vat) throw new Error(`BTW-code '${l.vatCode}' niet gevonden of geblokkeerd.`);
-          if (!["E", "B", "N"].includes(vat.Type)) warnings.push(`BTW-code ${trim(vat.Code)} is niet van het type 'exclusief'; controleer de bedragen.`);
-          const net = round2(l.amountExclVat);
-          lines.push({
-            glAccountId: gl.ID,
-            glCode: trim(gl.Code),
-            glDescription: gl.Description,
-            vatCode: vat.Code,
-            vatPct: round2(vat.Percentage * 100),
-            net,
-            vat: vatAmount(net, vat.Percentage),
-            description: l.description,
-          });
-        }
-
-        const net = round2(lines.reduce((s, l) => s + l.net, 0));
-        const vat = round2(lines.reduce((s, l) => s + l.vat, 0));
-        const gross = round2(net + vat);
-        if (a.totalInclVat !== undefined) {
-          const diff = round2(gross - a.totalInclVat);
-          if (Math.abs(diff) > 0.05) throw new Error(`Berekend totaal ${gross} wijkt ${diff} af van het factuurtotaal ${a.totalInclVat}. Controleer bedragen en BTW-codes.`);
-          if (diff !== 0) warnings.push(`Afrondingsverschil ${diff} t.o.v. het factuurtotaal; Exact berekent de BTW zelf.`);
-        }
-
-        const { analysis, truncated } = await history(a.supplierId);
-        const auto = autoEligibility(
-          analysis,
-          { journal: trim(journal.Code), sig: signature(lines.map((l) => ({ gl: l.glAccountId, vat: l.vatCode }))), net },
-          truncated
-        );
-
-        const description = (a.description ?? `${supplier.Name} ${a.invoiceNumber}`).slice(0, 60);
-        const payload = {
-          Journal: journal.Code,
-          Supplier: a.supplierId,
-          EntryDate: `${a.invoiceDate}T00:00:00`,
-          ...(a.dueDate && { DueDate: `${a.dueDate}T00:00:00` }),
-          Description: description,
-          YourRef: a.invoiceNumber,
-          PurchaseEntryLines: lines.map((l) => ({
-            GLAccount: l.glAccountId,
-            AmountFC: l.net,
-            VATCode: l.vatCode,
-            Description: (l.description ?? description).slice(0, 60),
-          })),
-        };
-
-        const draftId = crypto.randomBytes(4).toString("hex");
-        const preview = {
-          draftId,
-          division: a.division,
-          supplier: supplier.Name,
-          journal: `${trim(journal.Code)} ${journal.Description}`,
-          invoiceNumber: a.invoiceNumber,
-          invoiceDate: a.invoiceDate,
-          dueDate: a.dueDate ?? null,
-          lines: lines.map((l) => ({ gl: `${l.glCode} ${l.glDescription}`, net: l.net, vat: `${l.vatPct}% = ${l.vat}` })),
-          totals: { net, vat, gross },
-          attachment,
-          warnings,
-          autoEligible: auto.eligible,
-          autoBlockedBecause: auto.reasons,
-          expiresInMinutes: DRAFT_TTL_MS / 60000,
-        };
-        const drafts = loadDrafts();
-        drafts[draftId] = { division: a.division, payload, uploadId: a.uploadId,autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
-        saveDrafts(drafts);
-        audit({ event: "prepare", division: a.division, draftId, supplier: supplier.Name, invoiceNumber: a.invoiceNumber, gross });
-        return ok(preview);
+        return ok(await prepare(a));
       } catch (err) {
         return fail(err);
       }
@@ -412,45 +463,12 @@ function registerBookingTools(server, config, client) {
     },
     async ({ draftId, division, auto }) => {
       try {
-        const drafts = loadDrafts();
-        const draft = drafts[draftId];
-        if (!draft || draft.expiresAt < Date.now()) throw new Error("Voorbeeld niet gevonden of verlopen. Bereid de boeking opnieuw voor.");
-        if (String(draft.division) !== String(division)) throw new Error(`Voorbeeld is voor administratie ${draft.division}, niet ${division}.`);
         await assertDivision(division);
-        if (auto && !draft.autoEligible) {
-          throw new Error(`Niet geschikt voor automatisch boeken: ${draft.autoReasons.join("; ")}. Leg het voorbeeld aan de gebruiker voor.`);
-        }
-        const dup = await findDuplicate(draft.payload.Supplier, draft.payload.YourRef);
-        if (dup) throw new Error(`Factuur ${draft.payload.YourRef} is inmiddels al geboekt (boekstuk ${dup.EntryNumber}).`);
-
-        audit({ event: "commit-start", division, draftId, auto: !!auto, payload: draft.payload }); // faalt dit, dan wordt er niet geboekt
-        let res;
-        try {
-          // Eerst de PDF, dan de boeking: zo ontstaat er nooit een boeking zonder bijlage.
-          if (draft.uploadId && !draft.documentId) {
-            draft.documentId = await createDocument(draft);
-            saveDrafts(drafts); // bij een mislukte boeking niet nogmaals uploaden
-          }
-          const body = draft.documentId ? { ...draft.payload, Document: draft.documentId } : draft.payload;
-          res = await client.request("POST", "purchaseentry/PurchaseEntries", { body });
-        } catch (err) {
-          audit({ event: "commit-failed", draftId, error: String(err.message).slice(0, 500) });
-          throw err;
-        }
-        delete drafts[draftId];
-        saveDrafts(drafts);
-        const created = res?.d ?? {};
-        try {
-          audit({ event: "commit-done", draftId, entryId: created.EntryID, entryNumber: created.EntryNumber });
-        } catch {
-          // De boeking is gelukt; een mislukte logregel mag dat niet verbergen.
-        }
-        return ok({ booked: true, entryId: created.EntryID, entryNumber: created.EntryNumber, supplier: draft.preview.supplier, totals: draft.preview.totals });
+        return ok(await commit({ draftId, division, auto }));
       } catch (err) {
         return fail(err);
       }
     }
   );
 }
-
-module.exports = { registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
+module.exports = { createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
