@@ -126,25 +126,11 @@ function requireApiKey(req, res, next) {
   const bearerKey = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : undefined;
 
   if (headerKey !== config.mcpApiKey && bearerKey !== config.mcpApiKey) {
-    // Voor diagnose: nooit de waarde zelf, alleen lengte en een korte hash.
-    const given = headerKey ?? bearerKey ?? (authHeader || undefined);
-    lastRejected = {
-      at: new Date().toISOString(),
-      path: req.path,
-      via: headerKey !== undefined ? "x-api-key" : authHeader ? "authorization" : "geen sleutelheader",
-      length: given ? given.length : 0,
-      fingerprint: given ? crypto.createHash("sha256").update(given).digest("hex").slice(0, 8) : null,
-    };
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
   next();
 }
-
-let lastRejected = null;
-app.get("/auth-diagnose", requireSetupKey, (_req, res) => {
-  res.json({ lastRejected });
-});
 
 app.post("/mcp", requireApiKey, async (req, res) => {
   // Stateless: elke request krijgt een eigen server+transport-paar. Onze
