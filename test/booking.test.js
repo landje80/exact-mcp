@@ -64,4 +64,19 @@ assert.equal(low.vatCode, "09"); // ander tarief: btw-code van de bon houden
 assert.deepEqual(applyHistory([{ glAccountId: "x" }], { count: 0, usualLines: [] }, vats), [{ glAccountId: "x" }]);
 assert.ok(require("jose").jwtVerify, "jose is geinstalleerd");
 
+// Exact antwoordt met d.results, of met een kale array als $top is meegegeven
+const { rows } = require("../dist/booking.js");
+assert.deepEqual(rows({ d: { results: [1] } }), [1]);
+assert.deepEqual(rows({ d: [2] }), [2]);
+assert.deepEqual(rows({ d: {} }), []);
+assert.deepEqual(rows(undefined), []);
+
+// Crediteur alleen voorselecteren bij precies een treffer
+const { matchSupplier } = require("../dist/receipts.js");
+const creditors = [{ id: "p", name: "Johan Land (privé)" }, { id: "s", name: "Shell Zwolle" }, { id: "t", name: "Shell Kampen" }, { id: "a", name: "Anthropic Ireland" }];
+assert.equal(matchSupplier(creditors, true, "Anthropic Ireland, Limited"), "p");
+assert.equal(matchSupplier(creditors, false, "Anthropic Ireland, Limited"), "a");
+assert.equal(matchSupplier(creditors, false, "Shell"), "");
+assert.equal(matchSupplier(creditors, false, ""), "");
+
 console.log("booking tests: ok");

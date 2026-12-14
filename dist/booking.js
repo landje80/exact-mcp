@@ -28,7 +28,8 @@ const guid = (s) => {
   return s;
 };
 const round2 = (n) => Math.round(n * 100) / 100;
-const rows = (data) => data?.d?.results ?? [];
+// Exact geeft d.results terug, maar een kale array als d zodra $top is meegegeven.
+const rows = (data) => data?.d?.results ?? (Array.isArray(data?.d) ? data.d : []);
 const strip = ({ __metadata, ...rest }) => rest;
 const trim = (s) => String(s ?? "").trim();
 // Exact geeft BTW-percentages als breuk (0,21 = 21%), niet als 21.
@@ -122,6 +123,19 @@ function createBooking(config, client) {
 
   const get = (resource, query, division) => client.request("GET", resource, { query, division }).then(rows);
 
+  /** Alle pagina's (Exact levert er 60 per keer). */
+  async function getAll(resource, query, division) {
+    const all = [];
+    let skiptoken;
+    for (let page = 0; page < 50; page++) {
+      const data = await client.request("GET", resource, { query: { ...query, $skiptoken: skiptoken }, division });
+      all.push(...rows(data));
+      if (!data?.d?.__next) break;
+      skiptoken = new URL(data.d.__next).searchParams.get("$skiptoken");
+    }
+    return all;
+  }
+
   async function assertDivision(division) {
     const active = String(await client.getDivision());
     if (active !== String(division)) {
@@ -205,7 +219,7 @@ function createBooking(config, client) {
       if (gl.BalanceType === "B") warnings.push(`Rekening ${trim(gl.Code)} is een balansrekening; controleer of dat bedoeld is.`);
       const candidates = await get("vat/VATCodes", {
         $filter: `startswith(Code,'${quote(trim(l.vatCode))}') eq true`,
-        $select: "Code,Percentage,Type,IsBlocked",
+        $select: "Code,Percentage,Type,IsBlocked,Charged",
       }, a.division);
       const vat = candidates.find((v) => trim(v.Code) === trim(l.vatCode) && !v.IsBlocked);
       if (!vat) throw new Error(`BTW-code '${l.vatCode}' niet gevonden of geblokkeerd.`);
@@ -218,7 +232,9 @@ function createBooking(config, client) {
         vatCode: vat.Code,
         vatPct: round2(vat.Percentage * 100),
         net,
-        vat: vatAmount(net, vat.Percentage),
+        // Btw verlegd: die betaal je niet aan de leverancier; Exact boekt hem zelf aan beide kanten.
+        charged: Boolean(vat.Charged),
+        vat: vat.Charged ? 0 : vatAmount(net, vat.Percentage),
         description: l.description,
       });
     }
@@ -264,7 +280,7 @@ function createBooking(config, client) {
       invoiceNumber: a.invoiceNumber,
       invoiceDate: a.invoiceDate,
       dueDate: a.dueDate ?? null,
-      lines: lines.map((l) => ({ gl: `${l.glCode} ${l.glDescription}`, net: l.net, vat: `${l.vatPct}% = ${l.vat}` })),
+      lines: lines.map((l) => ({ gl: `${l.glCode} ${l.glDescription}`, net: l.net, vat: l.charged ? `${l.vatPct}% verlegd` : `${l.vatPct}% = ${l.vat}` })),
       totals: { net, vat, gross },
       attachment,
       warnings,
@@ -317,7 +333,7 @@ function createBooking(config, client) {
     return { booked: true, entryId: created.EntryID, entryNumber: created.EntryNumber, supplier: draft.preview.supplier, totals: draft.preview.totals };
   }
 
-  return { get, history, prepare, commit, assertDivision };
+  return { get, getAll, history, prepare, commit, assertDivision };
 }
 function registerBookingTools(server, config, client) {
   const { get, history, prepare, commit, assertDivision } = createBooking(config, client);
@@ -471,4 +487,4 @@ function registerBookingTools(server, config, client) {
     }
   );
 }
-module.exports = { createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
+module.exports = { rows, createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
