@@ -183,9 +183,10 @@ function registerReceiptRoutes(app, config, client) {
         booking.get("financial/Journals", { $filter: "Type eq 22", $select: "Code,Description,IsBlocked" }, division),
         booking.getAll("crm/Accounts", { $filter: "IsSupplier eq true", $select: "ID,Name", $orderby: "Name" }, division),
       ]);
+      // Alle rekeningen voor de keuzelijst; balansrekeningen (B) krijgen in de app een melding.
       const glAccounts = accounts
-        .filter((a) => a.BalanceType === "W")
-        .map((a) => ({ id: a.ID, code: trim(a.Code), description: a.Description }))
+        .filter((a) => a.BalanceType === "W" || a.BalanceType === "B")
+        .map((a) => ({ id: a.ID, code: trim(a.Code), description: a.Description, balance: a.BalanceType === "B" }))
         .sort((a, b) => a.code.localeCompare(b.code));
       const vatCodes = vats
         .filter((v) => (v.Type === "E" || v.Percentage === 0) && v.VATTransactionType !== "S")
@@ -196,7 +197,8 @@ function registerReceiptRoutes(app, config, client) {
       const context = [
         `Betaald via: ${paidVia || "onbekend"}. Toelichting van de indiener: ${trim(req.query.note) || "geen"}.`,
         "Grootboekrekeningen (code omschrijving):",
-        ...glAccounts.map((a) => `${a.code} ${a.description}`),
+        // Claude stelt alleen kostenrekeningen voor; een balansrekening kiest de gebruiker zelf.
+        ...glAccounts.filter((a) => !a.balance).map((a) => `${a.code} ${a.description}`),
         "Btw-codes voor inkoop (code, percentage, omschrijving):",
         ...vatCodes.map((v) => `${v.code}, ${v.pct}%${v.charged ? " verlegd" : ""}, ${v.description}`),
       ].join("\n");
