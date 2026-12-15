@@ -79,6 +79,40 @@ assert.equal(matchSupplier(creditors, false, "Anthropic Ireland, Limited"), "a")
 assert.equal(matchSupplier(creditors, false, "Shell"), "");
 assert.equal(matchSupplier(creditors, false, ""), "");
 
+// Bedrijf herkennen aan de koper op de factuur
+const { normalizeName, matchDivision, choosePaidVia, bumpHabit } = require("../dist/receipts.js");
+assert.equal(normalizeName("J.E. Land Holding B.V."), "jelandholding");
+assert.equal(normalizeName("Nice Lunch BV"), normalizeName("NiceLunch"));
+const divisions = [
+  { code: "1", name: "GBL B.V.", vat: "NL815478069B01", kvk: "05073392" },
+  { code: "2", name: "J.E. Land Holding B.V.", vat: "NL000000000B01", kvk: "05080427" },
+  { code: "3", name: "NiceLunch", vat: "", kvk: "" },
+];
+assert.equal(matchDivision(divisions, { vat: "NL 8154.78069 B01" })?.code, "1"); // btw-nummer, ook met spaties en punten
+assert.equal(matchDivision(divisions, { kvk: "05080427" })?.code, "2");
+assert.equal(matchDivision(divisions, { name: "J.E. Land Holding" })?.code, "2");
+assert.equal(matchDivision(divisions, { name: "Nice Lunch B.V., Zwolle" })?.code, "3"); // naam bevat de bedrijfsnaam
+assert.equal(matchDivision(divisions, { name: "Jansen Bouw" }), null);
+assert.equal(matchDivision(divisions, { name: "", vat: "", kvk: "" }), null); // kassabon zonder koper
+assert.equal(matchDivision([...divisions, { code: "4", name: "GBL Beheer", vat: "", kvk: "" }], { name: "GBL" })?.code, "1"); // gelijke naam wint van "bevat"
+assert.equal(matchDivision([{ code: "5", name: "Land", vat: "", kvk: "" }, { code: "6", name: "Land BV", vat: "", kvk: "" }], { name: "Land" }), null); // twee gelijke namen: niet raden
+
+// Betaalwijze: het document bepaalt het soort, de gewoonte de rekening, anders een logische gok
+const habit = { counts: { "Eigen rekening": 3, "Zakelijke creditcard": 1 }, last: "Zakelijke creditcard" };
+assert.equal(choosePaidVia({ habit, receipt: { paymentCue: "kaart" } }).value, "Eigen rekening"); // gewoonte binnen "kaart"
+assert.equal(choosePaidVia({ habit, receipt: { paymentCue: "contant" } }).value, "Contant"); // contant gaat voor de gewoonte
+assert.equal(choosePaidVia({ habit, receipt: { paymentCue: "bank" } }).value, "Eigen rekening");
+assert.equal(choosePaidVia({ habit: { counts: { "Zakelijke creditcard": 2 } }, receipt: { paymentCue: "bank" } }).value, "Zakelijke rekening"); // gewoonte past niet bij bank
+assert.equal(choosePaidVia({ habit, receipt: { paymentCue: "onbekend" } }).value, "Eigen rekening");
+assert.equal(choosePaidVia({ habit: { counts: { a: 1, b: 1 } }, receipt: { paymentCue: "onbekend" } }).value, "Zakelijke rekening"); // onbekende waarden negeren
+assert.equal(choosePaidVia({ receipt: { paymentCue: "kaart" } }).value, "Zakelijke creditcard");
+assert.equal(choosePaidVia({ receipt: { paymentCue: "onbekend", documentKind: "factuur" } }).value, "Zakelijke rekening");
+assert.equal(choosePaidVia({ receipt: { paymentCue: "onbekend", documentKind: "kassabon" } }).value, "Eigen rekening");
+const tie = { counts: { "Eigen rekening": 1, "Zakelijke creditcard": 1 }, last: "Zakelijke creditcard" };
+assert.equal(choosePaidVia({ habit: tie, receipt: { paymentCue: "kaart" } }).value, "Zakelijke creditcard"); // gelijkspel: laatste keuze
+assert.deepEqual(bumpHabit(undefined, "Contant"), { counts: { Contant: 1 }, last: "Contant" });
+assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen rekening"), { counts: { Contant: 1, "Eigen rekening": 1 }, last: "Eigen rekening" });
+
 // Boeken met extra bijlagen tegen een nagemaakte Exact-client
 (async () => {
   const fs = require("node:fs");
@@ -138,6 +172,66 @@ assert.equal(matchSupplier(creditors, false, ""), "");
   assert.equal(posts.filter((p) => p.resource === "documents/Documents").length, 1);
   assert.deepEqual(posts.filter((p) => p.resource === "documents/DocumentAttachments").map((p) => p.body.FileName), ["factuur.pdf", "bijlage.pdf"]);
   assert.equal(posts.find((p) => p.resource === "purchaseentry/PurchaseEntries").body.Document, "doc-1");
+
+  // /api/receipts met bedrijf en betaalwijze op automatisch, tegen nagemaakte Exact en Claude
+  const express = require("express");
+  const { registerReceiptRoutes } = require("../dist/receipts.js");
+  require.cache[require.resolve("jose")] = {
+    id: "jose", filename: "jose", loaded: true,
+    exports: { jwtVerify: async () => ({ payload: { preferred_username: "johan@juvion.nl" } }), createRemoteJWKSet: () => null },
+  };
+  const PRIVATE_ID = "33333333-3333-3333-3333-333333333333";
+  const VENDOR_ID = "44444444-4444-4444-4444-444444444444";
+  const readClient = {
+    getDivision: async () => "1",
+    async request(method, resource) {
+      const data = {
+        "system/Divisions": [
+          { Code: 1, Description: "GBL B.V.", VATNumber: "NL815478069B01", ChamberOfCommerceNumber: "05073392" },
+          { Code: 2, Description: "Holding B.V.", VATNumber: "NL000000000B01", ChamberOfCommerceNumber: "05080427" },
+        ],
+        "bulk/Financial/GLAccounts": [{ ID: GL, Code: "4000", Description: "Kosten", BalanceType: "W" }],
+        "vat/VATCodes": [{ Code: "2", Description: "Hoog", Percentage: 0.21, Type: "E", VATTransactionType: "P", Charged: false }],
+        "financial/Journals": [{ Code: "60", Description: "Inkoop", IsBlocked: false }],
+        "crm/Accounts": [{ ID: PRIVATE_ID, Name: "Johan Land (privé)" }, { ID: VENDOR_ID, Name: "Anthropic Ireland" }],
+      }[resource];
+      return { d: { results: data ?? [] } };
+    },
+  };
+  const realFetch = global.fetch;
+  const claudeCalls = { identify: 0, read: 0 };
+  global.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://api.anthropic.com")) return realFetch(url, init);
+    const identify = Boolean(JSON.parse(init.body).output_config.format.schema.properties.buyerName);
+    claudeCalls[identify ? "identify" : "read"]++;
+    const out = identify
+      ? { vendorName: "Anthropic Ireland, Limited", buyerName: "GBL B.V.", buyerVatNumber: "NL 8154.78069 B01", buyerKvk: "" }
+      : { vendorName: "Anthropic Ireland, Limited", invoiceNumber: "INV-1", invoiceDate: "2026-12-01", dueDate: "", totalInclVat: 121,
+          lines: [{ description: "Abonnement", amountExclVat: 100, glCode: "4000", vatCode: "2" }],
+          documentKind: "factuur", paymentCue: "kaart", paymentEvidence: "Visa 4242", remarks: "" };
+    return new Response(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(out) }] }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const app = express();
+  registerReceiptRoutes(app, { ...config, receipts: { appOrigin: "https://app.test", tenantId: "t", clientId: "c", anthropicApiKey: "k", allowedUsers: ["johan@juvion.nl"], model: "m" } }, readClient);
+  const server = app.listen(0);
+  const post = (query, body) =>
+    realFetch(`http://127.0.0.1:${server.address().port}/api/receipts?${query}`, { method: "POST", headers: { Authorization: "Bearer x", "Content-Type": "application/pdf" }, body }).then((r) => r.json());
+
+  const auto = await post("name=f.pdf", pdf("auto"));
+  assert.equal(auto.division, "1"); // koper op de factuur = GBL (btw-nummer)
+  assert.equal(auto.divisionName, "GBL B.V.");
+  assert.match(auto.detection.division, /btw-nummer/);
+  assert.equal(auto.paidVia, "Zakelijke creditcard"); // document zegt kaart, nog geen gewoonte
+  assert.equal(auto.supplierId, VENDOR_ID);
+  assert.equal(auto.divisions.length, 2);
+  const eigen = await post(`division=1&paidVia=${encodeURIComponent("Eigen rekening")}&uploadId=${auto.uploadId}`);
+  assert.equal(eigen.paidVia, "Eigen rekening");
+  assert.equal(eigen.supplierId, PRIVATE_ID); // privé betaald: crediteur is de privérekening
+  assert.equal(eigen.detection.paidVia, undefined); // zelf gekozen, dus geen uitleg
+  assert.deepEqual(claudeCalls, { identify: 1, read: 1 }); // wisselen van betaalwijze leest niet opnieuw uit
+  assert.match((await post("division=99&name=f.pdf", pdf("x"))).error, /Onbekend bedrijf/);
+  server.close();
+  global.fetch = realFetch;
 
   fs.rmSync(dir, { recursive: true, force: true });
   console.log("booking tests: ok");
