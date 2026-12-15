@@ -79,4 +79,66 @@ assert.equal(matchSupplier(creditors, false, "Anthropic Ireland, Limited"), "a")
 assert.equal(matchSupplier(creditors, false, "Shell"), "");
 assert.equal(matchSupplier(creditors, false, ""), "");
 
-console.log("booking tests: ok");
+// Boeken met extra bijlagen tegen een nagemaakte Exact-client
+(async () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { createBooking } = require("../dist/booking.js");
+  const { saveUpload } = require("../dist/uploads.js");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "booking-test-"));
+  const config = { tokenStorePath: path.join(dir, "tokens.json"), allowWrite: true };
+  const SUPPLIER = "11111111-1111-1111-1111-111111111111";
+  const GL = "22222222-2222-2222-2222-222222222222";
+  const pdf = (text) => Buffer.from("%PDF-1.4 " + text);
+
+  let failNextAttachment = null;
+  const posts = [];
+  const client = {
+    async request(method, resource, { body } = {}) {
+      if (method === "POST") {
+        if (resource === "documents/DocumentAttachments" && failNextAttachment === body.FileName) {
+          failNextAttachment = null;
+          throw new Error("Exact is even stuk");
+        }
+        posts.push({ resource, body });
+        if (resource === "documents/Documents") return { d: { ID: "doc-1" } };
+        if (resource === "purchaseentry/PurchaseEntries") return { d: { EntryID: "e1", EntryNumber: 60001 } };
+        return { d: {} };
+      }
+      const data = {
+        "crm/Accounts": [{ ID: SUPPLIER, Name: "Leverancier", IsSupplier: true }],
+        "financial/Journals": [{ Code: "60", Description: "Inkoop", IsBlocked: false }],
+        "financial/GLAccounts": [{ ID: GL, Code: "4000", Description: "Kosten", BalanceType: "W" }],
+        "vat/VATCodes": [{ Code: "2", Percentage: 0.21, Type: "E", IsBlocked: false, Charged: false }],
+      }[resource];
+      return { d: { results: data ?? [] } };
+    },
+  };
+
+  const booking = createBooking(config, client);
+  const main = saveUpload(config, pdf("hoofd"), "factuur.pdf").uploadId;
+  const extra = saveUpload(config, pdf("extra"), "bijlage.pdf").uploadId;
+  const input = {
+    division: "1", supplierId: SUPPLIER, journal: "60", invoiceDate: "2026-12-01", invoiceNumber: "F1", totalInclVat: 121,
+    uploadId: main, extraUploadIds: [extra, extra, main], lines: [{ glAccountId: GL, amountExclVat: 100, vatCode: "2" }],
+  };
+
+  // Dubbele en dezelfde-als-hoofdbestand-ids tellen niet mee
+  const preview = await booking.prepare(input);
+  assert.deepEqual(preview.attachments, ["factuur.pdf", "bijlage.pdf"]);
+
+  // Mislukt de tweede bijlage, dan blijft het document en de eerste bijlage staan en wordt niets dubbel gepost
+  failNextAttachment = "bijlage.pdf";
+  await assert.rejects(booking.commit({ draftId: preview.draftId, division: "1" }), /even stuk/);
+  assert.equal(posts.filter((p) => p.resource === "purchaseentry/PurchaseEntries").length, 0);
+  const result = await booking.commit({ draftId: preview.draftId, division: "1" });
+  assert.equal(result.booked, true);
+  assert.equal(posts.filter((p) => p.resource === "documents/Documents").length, 1);
+  assert.deepEqual(posts.filter((p) => p.resource === "documents/DocumentAttachments").map((p) => p.body.FileName), ["factuur.pdf", "bijlage.pdf"]);
+  assert.equal(posts.find((p) => p.resource === "purchaseentry/PurchaseEntries").body.Document, "doc-1");
+
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log("booking tests: ok");
+})();

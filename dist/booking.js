@@ -167,8 +167,15 @@ function createBooking(config, client) {
     return { analysis: analyzeHistory(entries, lines), truncated: lines.length >= PAGE_SIZE };
   }
 
+  async function attach(draft, uploadId) {
+    const { fileName, content } = readUpload(config, uploadId);
+    await client.request("POST", "documents/DocumentAttachments", {
+      division: draft.division,
+      body: { Document: draft.documentId, FileName: fileName, Attachment: content.toString("base64") },
+    });
+  }
+
   async function createDocument(draft) {
-    const { fileName, content } = readUpload(config, draft.uploadId);
     const doc = await client.request("POST", "documents/Documents", {
       division: draft.division,
       body: {
@@ -180,10 +187,6 @@ function createBooking(config, client) {
     });
     const id = doc?.d?.ID;
     if (!id) throw new Error("Exact gaf geen document-ID terug.");
-    await client.request("POST", "documents/DocumentAttachments", {
-      division: draft.division,
-      body: { Document: id, FileName: fileName, Attachment: content.toString("base64") },
-    });
     return id;
   }
 
@@ -204,7 +207,9 @@ function createBooking(config, client) {
     const dup = await findDuplicate(a.supplierId, a.invoiceNumber, a.division);
     if (dup) throw new Error(`Factuur ${a.invoiceNumber} van ${supplier.Name} is al geboekt (boekstuk ${dup.EntryNumber}).`);
 
-    const attachment = a.uploadId ? readUpload(config, a.uploadId).fileName : null;
+    const extraUploadIds = [...new Set(a.extraUploadIds ?? [])].filter((id) => id !== a.uploadId);
+    const attachments = [a.uploadId, ...extraUploadIds].filter(Boolean).map((id) => readUpload(config, id).fileName);
+    const attachment = attachments[0] ?? null;
 
     const warnings = [];
     if (!supplier.IsSupplier) warnings.push("Deze relatie is in Exact niet als leverancier gemarkeerd.");
@@ -283,13 +288,14 @@ function createBooking(config, client) {
       lines: lines.map((l) => ({ gl: `${l.glCode} ${l.glDescription}`, net: l.net, vat: l.charged ? `${l.vatPct}% verlegd` : `${l.vatPct}% = ${l.vat}` })),
       totals: { net, vat, gross },
       attachment,
+      attachments,
       warnings,
       autoEligible: auto.eligible,
       autoBlockedBecause: auto.reasons,
       expiresInMinutes: DRAFT_TTL_MS / 60000,
     };
     const drafts = loadDrafts();
-    drafts[draftId] = { division: a.division, payload, uploadId: a.uploadId, autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
+    drafts[draftId] = { division: a.division, payload, uploadId: a.uploadId, extraUploadIds, autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
     saveDrafts(drafts);
     audit({ event: "prepare", by: a.by, division: a.division, draftId, supplier: supplier.Name, invoiceNumber: a.invoiceNumber, gross });
     return preview;
@@ -311,10 +317,22 @@ function createBooking(config, client) {
     audit({ event: "commit-start", by, division, draftId, auto: !!auto, payload: draft.payload }); // faalt dit, dan wordt er niet geboekt
     let res;
     try {
-      // Eerst de PDF, dan de boeking: zo ontstaat er nooit een boeking zonder bijlage.
-      if (draft.uploadId && !draft.documentId) {
-        draft.documentId = await createDocument(draft);
-        saveDrafts(drafts); // bij een mislukte boeking niet nogmaals uploaden
+      // Eerst de bijlagen, dan de boeking: zo ontstaat er nooit een boeking zonder bijlage.
+      // Na elke stap bewaard, zodat een nieuwe poging niets dubbel uploadt.
+      const uploadIds = [draft.uploadId, ...(draft.extraUploadIds ?? [])].filter(Boolean);
+      if (uploadIds.length) {
+        if (!draft.documentId) {
+          draft.documentId = await createDocument(draft);
+          draft.attached = [];
+          saveDrafts(drafts);
+        }
+        draft.attached ??= [];
+        for (const id of uploadIds) {
+          if (draft.attached.includes(id)) continue;
+          await attach(draft, id);
+          draft.attached.push(id);
+          saveDrafts(drafts);
+        }
       }
       const body = draft.documentId ? { ...draft.payload, Document: draft.documentId } : draft.payload;
       res = await client.request("POST", "purchaseentry/PurchaseEntries", { body, division });

@@ -102,6 +102,7 @@ const bookSchema = z.object({
   description: z.string().max(200).optional(),
   totalInclVat: z.number().positive(),
   uploadId: z.string(),
+  extraUploadIds: z.array(z.string()).max(5).default([]),
   lines: z
     .array(z.object({ glAccountId: z.string(), amountExclVat: z.number().positive(), vatCode: z.string(), description: z.string().max(200).optional() }))
     .min(1)
@@ -240,6 +241,16 @@ function registerReceiptRoutes(app, config, client) {
         totalInclVat: round2(receipt.totalInclVat),
         lines,
       };
+    })
+  );
+
+  // Extra bijlage bij een boeking: alleen opslaan; /book koppelt hem aan het document.
+  router.post(
+    "/attachments",
+    express.raw({ type: () => true, limit: MAX_BYTES }),
+    handle(async (req) => {
+      const upload = saveUpload(config, req.body, req.query.name);
+      return { uploadId: upload.uploadId, name: upload.fileName };
     })
   );
 
