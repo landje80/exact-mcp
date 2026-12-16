@@ -32,6 +32,9 @@ const round2 = (n) => Math.round(n * 100) / 100;
 const rows = (data) => data?.d?.results ?? (Array.isArray(data?.d) ? data.d : []);
 const strip = ({ __metadata, ...rest }) => rest;
 const trim = (s) => String(s ?? "").trim();
+/** "J.E. Land Holding B.V." en "J E Land Holding" worden hetzelfde; rechtsvorm telt niet mee. */
+const normalizeName = (s) =>
+  trim(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(b v|n v|v o f|bv|nv|vof)\b/g, " ").replace(/\s+/g, "");
 // Exact geeft BTW-percentages als breuk (0,21 = 21%), niet als 21.
 const vatAmount = (net, rate) => round2(net * rate);
 
@@ -190,12 +193,50 @@ function createBooking(config, client) {
     return id;
   }
 
-  /** Controleert alles en bewaart een concept; boekt niets. */
+  /**
+   * Zorgt dat er een crediteur is met deze naam. Bestaat hij al (ook van een eerdere, half mislukte
+   * poging), dan wordt die gebruikt; anders wordt hij aangemaakt en teruggelezen.
+   */
+  async function ensureSupplier(name, division) {
+    const word = name.split(/[\s,]+/).find((w) => w.length >= 3) ?? name;
+    const [exact, similar] = await Promise.all([
+      get("crm/Accounts", { $filter: `Name eq '${quote(name)}'`, $select: "ID,Name,IsSupplier", $top: 5 }, division),
+      get("crm/Accounts", { $filter: `substringof('${quote(word)}',Name) eq true`, $select: "ID,Name,IsSupplier", $top: 30 }, division),
+    ]);
+    const key = normalizeName(name);
+    const same = [...exact, ...similar].filter((c) => normalizeName(c.Name) === key);
+    const existing = same.find((c) => c.IsSupplier);
+    if (existing) return { id: existing.ID, created: false };
+    if (same.length) {
+      throw new Error(`Er bestaat al een relatie '${same[0].Name}' in Exact die niet als crediteur is gemarkeerd. Markeer die in Exact als crediteur en boek daarna opnieuw.`);
+    }
+
+    const res = await client.request("POST", "crm/Accounts", { division, body: { Name: name, IsSupplier: true } });
+    const id = res?.d?.ID;
+    if (!id) throw new Error("Exact gaf geen relatie-ID terug. Er is niets geboekt.");
+    // Pas boeken als Exact hem echt als crediteur kent.
+    const readBack = async () => (await get("crm/Accounts", { $filter: `ID eq guid'${guid(id)}'`, $select: "ID,Name,IsSupplier" }, division))[0];
+    let saved = await readBack();
+    if (!saved?.IsSupplier) {
+      await client.request("PUT", `crm/Accounts(guid'${guid(id)}')`, { division, body: { IsSupplier: true } });
+      saved = await readBack();
+    }
+    if (!saved?.IsSupplier) {
+      throw new Error(`Relatie '${name}' is aangemaakt, maar Exact kent hem niet als crediteur. Er is niets geboekt. Markeer hem in Exact als crediteur en boek daarna opnieuw.`);
+    }
+    return { id, created: true };
+  }
+
+  /** Controleert alles en bewaart een concept; boekt niets. Met newSupplierName wordt de crediteur pas bij het boeken aangemaakt. */
   async function prepare(a) {
-    const [supplier] = await get("crm/Accounts", {
-      $filter: `ID eq guid'${guid(a.supplierId)}'`,
-      $select: "ID,Name,IsSupplier",
-    }, a.division);
+    const newName = trim(a.newSupplierName).slice(0, 100);
+    if (newName && a.supplierId) throw new Error("Kies een bestaande crediteur óf een nieuwe, niet beide.");
+    if (!newName && !a.supplierId) throw new Error("Kies een crediteur of geef de naam van de nieuwe crediteur.");
+    if (newName.length === 1) throw new Error("De naam van de nieuwe crediteur is te kort.");
+    const [existing] = newName
+      ? []
+      : await get("crm/Accounts", { $filter: `ID eq guid'${guid(a.supplierId)}'`, $select: "ID,Name,IsSupplier" }, a.division);
+    const supplier = newName ? { Name: newName, IsSupplier: true } : existing;
     if (!supplier) throw new Error("Leverancier niet gevonden in deze administratie.");
 
     const journals = await get("financial/Journals", { $filter: "Type eq 22", $select: "Code,Description,IsBlocked" }, a.division);
@@ -204,7 +245,7 @@ function createBooking(config, client) {
       throw new Error(`Inkoopdagboek '${a.journal}' niet gevonden of geblokkeerd. Beschikbaar: ${journals.map((j) => trim(j.Code)).join(", ")}`);
     }
 
-    const dup = await findDuplicate(a.supplierId, a.invoiceNumber, a.division);
+    const dup = newName ? undefined : await findDuplicate(a.supplierId, a.invoiceNumber, a.division);
     if (dup) throw new Error(`Factuur ${a.invoiceNumber} van ${supplier.Name} is al geboekt (boekstuk ${dup.EntryNumber}).`);
 
     const extraUploadIds = [...new Set(a.extraUploadIds ?? [])].filter((id) => id !== a.uploadId);
@@ -212,7 +253,8 @@ function createBooking(config, client) {
     const attachment = attachments[0] ?? null;
 
     const warnings = [];
-    if (!supplier.IsSupplier) warnings.push("Deze relatie is in Exact niet als leverancier gemarkeerd.");
+    if (newName) warnings.push(`Nieuwe crediteur: '${newName}' wordt bij het boeken eerst aangemaakt in Exact.`);
+    else if (!supplier.IsSupplier) warnings.push("Deze relatie is in Exact niet als leverancier gemarkeerd.");
 
     const lines = [];
     for (const l of a.lines) {
@@ -253,7 +295,7 @@ function createBooking(config, client) {
       if (diff !== 0) warnings.push(`Afrondingsverschil ${diff} t.o.v. het factuurtotaal; Exact berekent de BTW zelf.`);
     }
 
-    const { analysis, truncated } = await history(a.supplierId, a.division);
+    const { analysis, truncated } = newName ? { analysis: analyzeHistory([], []), truncated: false } : await history(a.supplierId, a.division);
     const auto = autoEligibility(
       analysis,
       { journal: trim(journal.Code), sig: signature(lines.map((l) => ({ gl: l.glAccountId, vat: l.vatCode }))), net },
@@ -281,6 +323,7 @@ function createBooking(config, client) {
       draftId,
       division: a.division,
       supplier: supplier.Name,
+      newSupplier: Boolean(newName),
       journal: `${trim(journal.Code)} ${journal.Description}`,
       invoiceNumber: a.invoiceNumber,
       invoiceDate: a.invoiceDate,
@@ -295,7 +338,7 @@ function createBooking(config, client) {
       expiresInMinutes: DRAFT_TTL_MS / 60000,
     };
     const drafts = loadDrafts();
-    drafts[draftId] = { division: a.division, payload, uploadId: a.uploadId, extraUploadIds, autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
+    drafts[draftId] = { division: a.division, payload, newSupplierName: newName || undefined, uploadId: a.uploadId, extraUploadIds, autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
     saveDrafts(drafts);
     audit({ event: "prepare", by: a.by, division: a.division, draftId, supplier: supplier.Name, invoiceNumber: a.invoiceNumber, gross });
     return preview;
@@ -311,6 +354,21 @@ function createBooking(config, client) {
     if (auto && !draft.autoEligible) {
       throw new Error(`Niet geschikt voor automatisch boeken: ${draft.autoReasons.join("; ")}. Leg het voorbeeld aan de gebruiker voor.`);
     }
+    // Volgorde naar Exact: eerst de crediteur (de rest verwijst ernaar), dan document en bijlagen, als laatste de boeking.
+    if (draft.newSupplierName && !draft.payload.Supplier) {
+      audit({ event: "supplier-start", by, division, draftId, name: draft.newSupplierName });
+      try {
+        const supplier = await ensureSupplier(draft.newSupplierName, division);
+        draft.payload.Supplier = supplier.id;
+        draft.supplierCreated = supplier.created;
+        saveDrafts(drafts); // bij een nieuwe poging met dit voorbeeld niet nogmaals aanmaken
+        audit({ event: "supplier-done", draftId, supplierId: supplier.id, created: supplier.created });
+      } catch (err) {
+        audit({ event: "supplier-failed", draftId, error: String(err.message).slice(0, 500) });
+        throw err;
+      }
+    }
+
     const dup = await findDuplicate(draft.payload.Supplier, draft.payload.YourRef, division);
     if (dup) throw new Error(`Factuur ${draft.payload.YourRef} is inmiddels al geboekt (boekstuk ${dup.EntryNumber}).`);
 
@@ -348,7 +406,15 @@ function createBooking(config, client) {
     } catch {
       // De boeking is gelukt; een mislukte logregel mag dat niet verbergen.
     }
-    return { booked: true, entryId: created.EntryID, entryNumber: created.EntryNumber, supplier: draft.preview.supplier, totals: draft.preview.totals };
+    return {
+      booked: true,
+      entryId: created.EntryID,
+      entryNumber: created.EntryNumber,
+      supplier: draft.preview.supplier,
+      supplierCreated: Boolean(draft.supplierCreated),
+      supplierReused: Boolean(draft.newSupplierName) && !draft.supplierCreated, // bestond al, bijvoorbeeld na een eerdere mislukte poging
+      totals: draft.preview.totals,
+    };
   }
 
   return { get, getAll, history, prepare, commit, assertDivision };
@@ -505,4 +571,4 @@ function registerBookingTools(server, config, client) {
     }
   );
 }
-module.exports = { rows, createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
+module.exports = { rows, normalizeName, createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };

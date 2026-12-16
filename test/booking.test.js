@@ -173,6 +173,82 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   assert.deepEqual(posts.filter((p) => p.resource === "documents/DocumentAttachments").map((p) => p.body.FileName), ["factuur.pdf", "bijlage.pdf"]);
   assert.equal(posts.find((p) => p.resource === "purchaseentry/PurchaseEntries").body.Document, "doc-1");
 
+  // Nieuwe crediteur: eerst de relatie, dan document en bijlage, als laatste de boeking
+  const NB_ID = "55555555-5555-5555-5555-555555555555";
+  const nbAccounts = [];
+  let nbOrder = [];
+  let nbExactMarksSupplier = true;
+  const nbClient = {
+    async request(method, resource, { body, query } = {}) {
+      if (method === "POST") {
+        nbOrder.push(resource);
+        if (resource === "crm/Accounts") {
+          nbAccounts.push({ ID: NB_ID, Name: body.Name, IsSupplier: nbExactMarksSupplier && body.IsSupplier });
+          return { d: { ID: NB_ID } };
+        }
+        if (resource === "documents/Documents") { assert.equal(body.Account, NB_ID); return { d: { ID: "doc-nb" } }; }
+        if (resource === "purchaseentry/PurchaseEntries") { assert.equal(body.Supplier, NB_ID); assert.equal(body.Document, "doc-nb"); return { d: { EntryID: "e", EntryNumber: 7 } }; }
+        return { d: {} };
+      }
+      if (method === "PUT") { nbOrder.push("PUT " + resource); return null; }
+      if (resource === "crm/Accounts") {
+        const byId = String(query?.$filter).startsWith("ID eq");
+        return { d: { results: byId ? nbAccounts.filter((a) => query.$filter.includes(a.ID)) : nbAccounts } };
+      }
+      const data = {
+        "financial/Journals": [{ Code: "60", Description: "Inkoop", IsBlocked: false }],
+        "financial/GLAccounts": [{ ID: GL, Code: "4000", Description: "Kosten", BalanceType: "W" }],
+        "vat/VATCodes": [{ Code: "2", Percentage: 0.21, Type: "E", IsBlocked: false, Charged: false }],
+      }[resource];
+      return { d: { results: data ?? [] } };
+    },
+  };
+  const nbBooking = createBooking(config, nbClient);
+  const nbInput = (name, invoiceNumber) => ({
+    division: "1", newSupplierName: name, journal: "60", invoiceDate: "2026-12-02", invoiceNumber, totalInclVat: 121,
+    uploadId: saveUpload(config, pdf(invoiceNumber), invoiceNumber + ".pdf").uploadId,
+    lines: [{ glAccountId: GL, amountExclVat: 100, vatCode: "2" }],
+  });
+
+  const nbPreview = await nbBooking.prepare(nbInput("Nieuwe Leverancier B.V.", "N1"));
+  assert.equal(nbPreview.newSupplier, true);
+  assert.match(nbPreview.warnings.join(" "), /Nieuwe crediteur/);
+  assert.deepEqual(nbOrder, []); // voorbereiden schrijft niets naar Exact
+  const nbDone = await nbBooking.commit({ draftId: nbPreview.draftId, division: "1" });
+  assert.deepEqual(nbOrder, ["crm/Accounts", "documents/Documents", "documents/DocumentAttachments", "purchaseentry/PurchaseEntries"]);
+  assert.equal(nbDone.supplierCreated, true);
+
+  // Tweede boeking met dezelfde naam (rechtsvorm telt niet): de bestaande crediteur wordt gebruikt, niet nog een aangemaakt
+  nbOrder = [];
+  const nbAgain = await nbBooking.commit({ draftId: (await nbBooking.prepare(nbInput("Nieuwe Leverancier", "N2"))).draftId, division: "1" });
+  assert.equal(nbOrder.includes("crm/Accounts"), false);
+  assert.deepEqual([nbAgain.supplierCreated, nbAgain.supplierReused], [false, true]);
+
+  // Voorbereiding faalt (onbekende btw-code): er wordt niets aangemaakt
+  nbOrder = [];
+  await assert.rejects(nbBooking.prepare({ ...nbInput("Andere Leverancier", "N3"), lines: [{ glAccountId: GL, amountExclVat: 100, vatCode: "99" }] }), /BTW-code/);
+  assert.deepEqual(nbOrder, []);
+  await assert.rejects(nbBooking.prepare({ ...nbInput("X Y", "N4"), supplierId: SUPPLIER }), /óf een nieuwe/);
+
+  // Exact kent de nieuwe relatie niet als crediteur: niets boeken, en een nieuwe poging legt uit waarom
+  nbExactMarksSupplier = false;
+  nbAccounts.length = 0;
+  nbOrder = [];
+  const nbBad = await nbBooking.prepare(nbInput("Vreemde Leverancier", "N5"));
+  await assert.rejects(nbBooking.commit({ draftId: nbBad.draftId, division: "1" }), /niet als crediteur/);
+  assert.equal(nbOrder.includes("documents/Documents"), false);
+  assert.equal(nbOrder.includes("purchaseentry/PurchaseEntries"), false);
+  assert.equal(nbOrder.some((o) => o.startsWith("PUT")), true); // eerst nog geprobeerd te corrigeren
+  await assert.rejects(nbBooking.commit({ draftId: (await nbBooking.prepare(nbInput("Vreemde Leverancier", "N6"))).draftId, division: "1" }), /bestaat al een relatie/);
+
+  // Alleen een leverancier zonder enige treffer wordt als nieuw voorgesteld
+  const { looksNew } = require("../dist/receipts.js");
+  assert.equal(looksNew(creditors, false, "Totaal Onbekend BV"), true);
+  assert.equal(looksNew(creditors, false, "Shell"), false); // twee treffers: onduidelijk, niet raden
+  assert.equal(looksNew(creditors, false, "Anthropic Ireland, Limited"), false);
+  assert.equal(looksNew(creditors, true, "Totaal Onbekend BV"), false); // privé betaald
+  assert.equal(looksNew(creditors, false, ""), false);
+
   // /api/receipts met bedrijf en betaalwijze op automatisch, tegen nagemaakte Exact en Claude
   const express = require("express");
   const { registerReceiptRoutes } = require("../dist/receipts.js");

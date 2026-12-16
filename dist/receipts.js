@@ -6,7 +6,7 @@ const path = require("node:path");
 const express = require("express");
 const { z } = require("zod");
 const { saveUpload, readUpload, MAX_BYTES } = require("./uploads.js");
-const { createBooking } = require("./booking.js");
+const { createBooking, normalizeName } = require("./booking.js");
 
 const PAID_VIA = ["Eigen rekening", "Zakelijke creditcard", "Zakelijke rekening", "Contant"];
 // Zelf betaald: de crediteur is dan niet de winkel maar degene die het voorschoot.
@@ -15,9 +15,6 @@ const PRIVATE_PAYMENTS = ["Eigen rekening", "Contant"];
 const trim = (s) => String(s ?? "").trim();
 const round2 = (n) => Math.round(n * 100) / 100;
 
-/** "J.E. Land Holding B.V." en "J E Land Holding" worden hetzelfde; rechtsvorm telt niet mee. */
-const normalizeName = (s) =>
-  trim(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(b v|n v|v o f|bv|nv|vof)\b/g, " ").replace(/\s+/g, "");
 const idOf = (s) => trim(s).toUpperCase().replace(/[^A-Z0-9]/g, "");
 
 /**
@@ -79,12 +76,20 @@ function supplierSearchTerm(vendorName) {
   return words[0] ?? "";
 }
 
+const supplierHits = (suppliers, isPrivate, vendorName) => {
+  const term = supplierSearchTerm(vendorName).toLowerCase();
+  return suppliers.filter((s) => (isPrivate ? /priv[eé]/i.test(s.name) : term && s.name.toLowerCase().includes(term)));
+};
+
 /** Alleen een eenduidige treffer wordt voorgeselecteerd; anders kiest de gebruiker. */
 function matchSupplier(suppliers, isPrivate, vendorName) {
-  const term = supplierSearchTerm(vendorName).toLowerCase();
-  const hits = suppliers.filter((s) => (isPrivate ? /priv[eé]/i.test(s.name) : term && s.name.toLowerCase().includes(term)));
+  const hits = supplierHits(suppliers, isPrivate, vendorName);
   return hits.length === 1 ? hits[0].id : "";
 }
+
+/** Een leverancier zonder enige treffer staat waarschijnlijk nog niet in Exact; de app stelt dan een nieuwe crediteur voor. */
+const looksNew = (suppliers, isPrivate, vendorName) =>
+  !isPrivate && Boolean(supplierSearchTerm(vendorName)) && supplierHits(suppliers, false, vendorName).length === 0;
 
 /** Boekt de leverancier altijd op dezelfde ene rekening, neem die over voor alle regels. */
 function applyHistory(lines, analysis, vatCodes) {
@@ -159,7 +164,9 @@ async function readReceipt({ anthropicApiKey, model }, file, context, system = S
 
 const bookSchema = z.object({
   division: z.string().regex(/^\d+$/),
-  supplierId: z.string(),
+  // Een bestaande crediteur, of de naam van een nieuwe die bij het boeken wordt aangemaakt.
+  supplierId: z.string().optional(),
+  newSupplierName: z.string().trim().min(2).max(100).optional(),
   journal: z.string(),
   invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
@@ -370,6 +377,7 @@ function registerReceiptRoutes(app, config, client) {
         remarks: receipt.remarks,
         suppliers,
         supplierId,
+        suggestNewSupplier: !supplierId && looksNew(suppliers, isPrivate, receipt.vendorName),
         journals: journalList,
         journal,
         glAccounts,
@@ -416,4 +424,4 @@ function registerReceiptRoutes(app, config, client) {
   app.use("/api", router);
 }
 
-module.exports = { registerReceiptRoutes, fallbackInvoiceNumber, supplierSearchTerm, matchSupplier, applyHistory, normalizeName, matchDivision, choosePaidVia, bumpHabit };
+module.exports = { registerReceiptRoutes, fallbackInvoiceNumber, supplierSearchTerm, matchSupplier, looksNew, applyHistory, normalizeName, matchDivision, choosePaidVia, bumpHabit };
