@@ -178,10 +178,16 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   const nbAccounts = [];
   let nbOrder = [];
   let nbExactMarksSupplier = true;
+  let nbRejectAddress = false;
+  let nbRejectBank = false;
+  const nbBodies = [];
   const nbClient = {
     async request(method, resource, { body, query } = {}) {
       if (method === "POST") {
         nbOrder.push(resource);
+        nbBodies.push({ resource, body });
+        if (resource === "crm/Accounts" && nbRejectAddress && body.AddressLine1) throw new Error("Exact Online API-fout POST crm/Accounts (400): Postcode te lang");
+        if (resource === "crm/BankAccounts" && nbRejectBank) throw new Error("Exact Online API-fout POST crm/BankAccounts (400): ongeldig");
         if (resource === "crm/Accounts") {
           nbAccounts.push({ ID: NB_ID, Name: body.Name, IsSupplier: nbExactMarksSupplier && body.IsSupplier });
           return { d: { ID: NB_ID } };
@@ -224,6 +230,45 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   assert.equal(nbOrder.includes("crm/Accounts"), false);
   assert.deepEqual([nbAgain.supplierCreated, nbAgain.supplierReused], [false, true]);
 
+  // Adres en bankrekening gaan mee: relatie met adres, dan de bankrekening, dan document en boeking
+  const details = { addressLine1: "Marsweg 40", postcode: "8013 PD", city: "Zwolle", country: "nl", iban: "nl91 abna 0417 1643 00" };
+  nbOrder = [];
+  nbBodies.length = 0;
+  const nbFull = await nbBooking.commit({ draftId: (await nbBooking.prepare({ ...nbInput("Compleet BV", "N7"), newSupplierDetails: details })).draftId, division: "1" });
+  assert.deepEqual(nbOrder, ["crm/Accounts", "crm/BankAccounts", "documents/Documents", "documents/DocumentAttachments", "purchaseentry/PurchaseEntries"]);
+  assert.deepEqual(nbBodies[0].body, { Name: "Compleet BV", IsSupplier: true, AddressLine1: "Marsweg 40", Postcode: "8013 PD", City: "Zwolle", Country: "NL" });
+  assert.deepEqual(nbBodies[1].body, { Account: NB_ID, BankAccount: "NL91ABNA0417164300", Main: true }); // IBAN zonder spaties, hoofdletters
+  assert.deepEqual(nbFull.supplierNotes, []);
+
+  // Een ongeldig IBAN stopt het boeken voordat er iets is aangemaakt
+  nbOrder = [];
+  await assert.rejects(nbBooking.prepare({ ...nbInput("Fout IBAN BV", "N8"), newSupplierDetails: { iban: "NL91ABNA0417164301" } }), /IBAN/);
+  assert.deepEqual(nbOrder, []);
+
+  // Weigert Exact het adres: de crediteur komt er zonder adres, de boeking gaat door met een melding
+  nbRejectAddress = true;
+  nbBodies.length = 0;
+  const nbNoAddress = await nbBooking.commit({ draftId: (await nbBooking.prepare({ ...nbInput("Zonder Adres BV", "N9"), newSupplierDetails: details })).draftId, division: "1" });
+  const nbPosted = nbBodies.filter((b) => b.resource === "crm/Accounts");
+  assert.equal(nbPosted.length, 2);
+  assert.equal(nbPosted[1].body.AddressLine1, undefined);
+  assert.match(nbNoAddress.supplierNotes.join(" "), /Adres niet overgenomen/);
+  assert.equal(nbNoAddress.booked, true);
+  nbRejectAddress = false;
+
+  // Weigert Exact de bankrekening: de boeking gaat door met een melding
+  nbRejectBank = true;
+  const nbNoBank = await nbBooking.commit({ draftId: (await nbBooking.prepare({ ...nbInput("Zonder Bank BV", "N10"), newSupplierDetails: details })).draftId, division: "1" });
+  assert.match(nbNoBank.supplierNotes.join(" "), /IBAN niet toegevoegd/);
+  assert.equal(nbNoBank.booked, true);
+  nbRejectBank = false;
+
+  // Bestaande crediteur: adres en IBAN worden niet overschreven
+  nbOrder = [];
+  const nbExisting = await nbBooking.commit({ draftId: (await nbBooking.prepare({ ...nbInput("Compleet", "N11"), newSupplierDetails: details })).draftId, division: "1" });
+  assert.equal(nbOrder.includes("crm/Accounts") || nbOrder.includes("crm/BankAccounts"), false);
+  assert.match(nbExisting.supplierNotes.join(" "), /niet gewijzigd/);
+
   // Voorbereiding faalt (onbekende btw-code): er wordt niets aangemaakt
   nbOrder = [];
   await assert.rejects(nbBooking.prepare({ ...nbInput("Andere Leverancier", "N3"), lines: [{ glAccountId: GL, amountExclVat: 100, vatCode: "99" }] }), /BTW-code/);
@@ -240,6 +285,23 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   assert.equal(nbOrder.includes("purchaseentry/PurchaseEntries"), false);
   assert.equal(nbOrder.some((o) => o.startsWith("PUT")), true); // eerst nog geprobeerd te corrigeren
   await assert.rejects(nbBooking.commit({ draftId: (await nbBooking.prepare(nbInput("Vreemde Leverancier", "N6"))).draftId, division: "1" }), /bestaat al een relatie/);
+
+  // IBAN-controle en gegevens van de verkoper uit de factuur
+  const { validIban } = require("../dist/booking.js");
+  const { vendorDetails } = require("../dist/receipts.js");
+  assert.equal(validIban("NL91ABNA0417164300"), true);
+  assert.equal(validIban("nl91 abna 0417 1643 00"), true);
+  assert.equal(validIban("GB82 WEST 1234 5698 7654 32"), true);
+  assert.equal(validIban("NL91ABNA0417164301"), false); // controlegetal klopt niet
+  assert.equal(validIban("1234"), false);
+  assert.equal(validIban(""), false);
+  assert.equal(validIban(undefined), false);
+  assert.deepEqual(
+    vendorDetails({ vendorAddress: " Marsweg 40 ", vendorPostcode: "8013 PD", vendorCity: "Zwolle", vendorCountry: "nl", vendorIban: "NL91 ABNA 0417 1643 00" }),
+    { addressLine1: "Marsweg 40", postcode: "8013 PD", city: "Zwolle", country: "NL", iban: "NL91ABNA0417164300" }
+  );
+  assert.deepEqual(vendorDetails({ vendorCountry: "Nederland", vendorIban: "NL91ABNA0417164301" }), { addressLine1: "", postcode: "", city: "", country: "", iban: "" }); // geen landcode, ongeldig IBAN
+  assert.deepEqual(vendorDetails({}), { addressLine1: "", postcode: "", city: "", country: "", iban: "" });
 
   // Alleen een leverancier zonder enige treffer wordt als nieuw voorgesteld
   const { looksNew } = require("../dist/receipts.js");
@@ -284,7 +346,8 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
       ? { vendorName: "Anthropic Ireland, Limited", buyerName: "GBL B.V.", buyerVatNumber: "NL 8154.78069 B01", buyerKvk: "" }
       : { vendorName: "Anthropic Ireland, Limited", invoiceNumber: "INV-1", invoiceDate: "2026-12-01", dueDate: "", totalInclVat: 121,
           lines: [{ description: "Abonnement", amountExclVat: 100, glCode: "4000", vatCode: "2" }],
-          documentKind: "factuur", paymentCue: "kaart", paymentEvidence: "Visa 4242", remarks: "" };
+          documentKind: "factuur", paymentCue: "kaart", paymentEvidence: "Visa 4242", remarks: "",
+          vendorAddress: "Marsweg 40", vendorPostcode: "8013 PD", vendorCity: "Zwolle", vendorCountry: "NL", vendorIban: "NL91 ABNA 0417 1643 00" };
     return new Response(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(out) }] }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const app = express();
@@ -300,6 +363,7 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   assert.equal(auto.paidVia, "Zakelijke creditcard"); // document zegt kaart, nog geen gewoonte
   assert.equal(auto.supplierId, VENDOR_ID);
   assert.equal(auto.divisions.length, 2);
+  assert.deepEqual(auto.vendorDetails, { addressLine1: "Marsweg 40", postcode: "8013 PD", city: "Zwolle", country: "NL", iban: "NL91ABNA0417164300" });
   const eigen = await post(`division=1&paidVia=${encodeURIComponent("Eigen rekening")}&uploadId=${auto.uploadId}`);
   assert.equal(eigen.paidVia, "Eigen rekening");
   assert.equal(eigen.supplierId, PRIVATE_ID); // privé betaald: crediteur is de privérekening

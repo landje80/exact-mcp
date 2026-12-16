@@ -6,7 +6,9 @@ const path = require("node:path");
 const express = require("express");
 const { z } = require("zod");
 const { saveUpload, readUpload, MAX_BYTES } = require("./uploads.js");
-const { createBooking, normalizeName } = require("./booking.js");
+const { createBooking, normalizeName, validIban } = require("./booking.js");
+
+const normalizeIban = (v) => String(v ?? "").replace(/\s+/g, "").toUpperCase();
 
 const PAID_VIA = ["Eigen rekening", "Zakelijke creditcard", "Zakelijke rekening", "Contant"];
 // Zelf betaald: de crediteur is dan niet de winkel maar degene die het voorschoot.
@@ -57,6 +59,19 @@ function choosePaidVia({ habit, receipt }) {
   return receipt.documentKind === "kassabon"
     ? { value: "Eigen rekening", reason: "Een kassabon, meestal zelf voorgeschoten. Een gok: controleer dit." }
     : { value: "Zakelijke rekening", reason: "Een factuur met betaaltermijn, meestal van de zakelijke rekening. Een gok: controleer dit." };
+}
+
+/** Gegevens van de verkoper voor een eventuele nieuwe crediteur; een IBAN dat niet klopt wordt weggelaten. */
+function vendorDetails(receipt) {
+  const country = trim(receipt.vendorCountry).toUpperCase();
+  const iban = normalizeIban(receipt.vendorIban);
+  return {
+    addressLine1: trim(receipt.vendorAddress).slice(0, 100),
+    postcode: trim(receipt.vendorPostcode).slice(0, 20),
+    city: trim(receipt.vendorCity).slice(0, 100),
+    country: /^[A-Z]{2}$/.test(country) ? country : "",
+    iban: validIban(iban) ? iban : "",
+  };
 }
 
 const bumpHabit = (habit, paidVia) => ({
@@ -116,6 +131,7 @@ const SYSTEM = `Je leest Nederlandse bonnen en inkoopfacturen uit voor de boekho
 - Data als JJJJ-MM-DD.
 - documentKind: "factuur" bij een factuur met betaaltermijn of factuurnummer, "kassabon" bij een kassabon of betaalbewijs van een directe aankoop.
 - paymentCue: alleen als het document zelf zegt hoe er betaald is: "contant" (contant betaald), "kaart" (betaald met een bank- of creditcard, ook online), "bank" (te betalen of betaald via overschrijving, incasso of iDEAL). Anders "onbekend". Raad niet. paymentEvidence: kort wat je zag (bijvoorbeeld "Mastercard 4242"), anders lege tekst.
+- vendorAddress (straat en huisnummer), vendorPostcode, vendorCity, vendorCountry (tweeletterige landcode, bijvoorbeeld NL) en vendorIban zijn gegevens van de verkoper (de afzender), niet van de koper of het afleveradres. Staan er meerdere IBAN's, neem dan het rekeningnummer waarop betaald moet worden. Ontbreekt iets: lege tekst. Raad niet.
 - Is iets onbekend of onleesbaar: lege tekst of 0, en leg het uit in remarks (Nederlands, kort).`;
 
 const str = { type: "string" };
@@ -131,6 +147,11 @@ const SCHEMA = object({
   documentKind: { type: "string", enum: ["factuur", "kassabon"] },
   paymentCue: { type: "string", enum: ["contant", "kaart", "bank", "onbekend"] },
   paymentEvidence: str,
+  vendorAddress: str,
+  vendorPostcode: str,
+  vendorCity: str,
+  vendorCountry: str,
+  vendorIban: str,
   remarks: str,
 });
 
@@ -167,6 +188,15 @@ const bookSchema = z.object({
   // Een bestaande crediteur, of de naam van een nieuwe die bij het boeken wordt aangemaakt.
   supplierId: z.string().optional(),
   newSupplierName: z.string().trim().min(2).max(100).optional(),
+  newSupplierDetails: z
+    .object({
+      addressLine1: z.string().max(100).optional(),
+      postcode: z.string().max(20).optional(),
+      city: z.string().max(100).optional(),
+      country: z.string().max(2).optional(),
+      iban: z.string().max(40).optional(),
+    })
+    .optional(),
   journal: z.string(),
   invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
@@ -378,6 +408,7 @@ function registerReceiptRoutes(app, config, client) {
         suppliers,
         supplierId,
         suggestNewSupplier: !supplierId && looksNew(suppliers, isPrivate, receipt.vendorName),
+        vendorDetails: vendorDetails(receipt),
         journals: journalList,
         journal,
         glAccounts,
@@ -417,11 +448,11 @@ function registerReceiptRoutes(app, config, client) {
           console.error("bonnetjes-api: gewoonte niet bewaard:", err.message); // de boeking is gelukt
         }
       }
-      return { ...result, warnings: preview.warnings };
+      return { ...result, warnings: [...preview.warnings, ...(result.supplierNotes ?? [])] };
     })
   );
 
   app.use("/api", router);
 }
 
-module.exports = { registerReceiptRoutes, fallbackInvoiceNumber, supplierSearchTerm, matchSupplier, looksNew, applyHistory, normalizeName, matchDivision, choosePaidVia, bumpHabit };
+module.exports = { registerReceiptRoutes, fallbackInvoiceNumber, supplierSearchTerm, matchSupplier, looksNew, vendorDetails, applyHistory, normalizeName, matchDivision, choosePaidVia, bumpHabit };

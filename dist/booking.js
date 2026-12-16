@@ -32,6 +32,30 @@ const round2 = (n) => Math.round(n * 100) / 100;
 const rows = (data) => data?.d?.results ?? (Array.isArray(data?.d) ? data.d : []);
 const strip = ({ __metadata, ...rest }) => rest;
 const trim = (s) => String(s ?? "").trim();
+const normalizeIban = (v) => String(v ?? "").replace(/\s+/g, "").toUpperCase();
+/** IBAN-controle: opbouw en controlegetal (mod 97), zodat een verkeerd gelezen nummer niet in Exact belandt. */
+function validIban(value) {
+  const iban = normalizeIban(value);
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)) return false;
+  const digits = (iban.slice(4) + iban.slice(0, 4)).replace(/[A-Z]/g, (c) => c.charCodeAt(0) - 55);
+  return BigInt(digits) % 97n === 1n;
+}
+
+/** Gegevens voor een nieuwe crediteur, schoongemaakt; een ongeldig IBAN stopt de boeking voordat er iets wordt aangemaakt. */
+function supplierDetails(raw) {
+  const country = String(raw?.country ?? "").trim().toUpperCase();
+  const iban = normalizeIban(raw?.iban);
+  if (iban && !validIban(iban)) throw new Error("Het IBAN van de nieuwe crediteur klopt niet (controlegetal). Verbeter het of laat het leeg.");
+  const clean = (v, max) => String(v ?? "").trim().slice(0, max);
+  return {
+    AddressLine1: clean(raw?.addressLine1, 100),
+    Postcode: clean(raw?.postcode, 20),
+    City: clean(raw?.city, 100),
+    Country: /^[A-Z]{2}$/.test(country) ? country : "",
+    iban,
+  };
+}
+
 /** "J.E. Land Holding B.V." en "J E Land Holding" worden hetzelfde; rechtsvorm telt niet mee. */
 const normalizeName = (s) =>
   trim(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(b v|n v|v o f|bv|nv|vof)\b/g, " ").replace(/\s+/g, "");
@@ -197,7 +221,8 @@ function createBooking(config, client) {
    * Zorgt dat er een crediteur is met deze naam. Bestaat hij al (ook van een eerdere, half mislukte
    * poging), dan wordt die gebruikt; anders wordt hij aangemaakt en teruggelezen.
    */
-  async function ensureSupplier(name, division) {
+  async function ensureSupplier(name, details, division) {
+    const hasDetails = Boolean(details && (details.AddressLine1 || details.Postcode || details.City || details.iban));
     const word = name.split(/[\s,]+/).find((w) => w.length >= 3) ?? name;
     const [exact, similar] = await Promise.all([
       get("crm/Accounts", { $filter: `Name eq '${quote(name)}'`, $select: "ID,Name,IsSupplier", $top: 5 }, division),
@@ -206,12 +231,26 @@ function createBooking(config, client) {
     const key = normalizeName(name);
     const same = [...exact, ...similar].filter((c) => normalizeName(c.Name) === key);
     const existing = same.find((c) => c.IsSupplier);
-    if (existing) return { id: existing.ID, created: false };
+    if (existing) {
+      return { id: existing.ID, created: false, notes: hasDetails ? ["Bestaande crediteur gebruikt: adres en IBAN daarvan zijn niet gewijzigd."] : [] };
+    }
     if (same.length) {
       throw new Error(`Er bestaat al een relatie '${same[0].Name}' in Exact die niet als crediteur is gemarkeerd. Markeer die in Exact als crediteur en boek daarna opnieuw.`);
     }
 
-    const res = await client.request("POST", "crm/Accounts", { division, body: { Name: name, IsSupplier: true } });
+    const notes = [];
+    const address = Object.fromEntries(
+      Object.entries({ AddressLine1: details?.AddressLine1, Postcode: details?.Postcode, City: details?.City, Country: details?.Country }).filter(([, v]) => v)
+    );
+    let res;
+    try {
+      res = await client.request("POST", "crm/Accounts", { division, body: { Name: name, IsSupplier: true, ...address } });
+    } catch (err) {
+      if (!Object.keys(address).length) throw err;
+      // Het adres is een extraatje: weigert Exact het, maak de crediteur dan zonder adres aan.
+      notes.push(`Adres niet overgenomen, Exact weigerde het: ${String(err.message).slice(0, 150)}`);
+      res = await client.request("POST", "crm/Accounts", { division, body: { Name: name, IsSupplier: true } });
+    }
     const id = res?.d?.ID;
     if (!id) throw new Error("Exact gaf geen relatie-ID terug. Er is niets geboekt.");
     // Pas boeken als Exact hem echt als crediteur kent.
@@ -224,7 +263,15 @@ function createBooking(config, client) {
     if (!saved?.IsSupplier) {
       throw new Error(`Relatie '${name}' is aangemaakt, maar Exact kent hem niet als crediteur. Er is niets geboekt. Markeer hem in Exact als crediteur en boek daarna opnieuw.`);
     }
-    return { id, created: true };
+    // Bankrekening is bij Exact een eigen lijst die aan de relatie hangt; een mislukking houdt de boeking niet tegen.
+    if (details?.iban) {
+      try {
+        await client.request("POST", "crm/BankAccounts", { division, body: { Account: id, BankAccount: details.iban, Main: true } });
+      } catch (err) {
+        notes.push(`IBAN niet toegevoegd aan de crediteur: ${String(err.message).slice(0, 150)}`);
+      }
+    }
+    return { id, created: true, notes };
   }
 
   /** Controleert alles en bewaart een concept; boekt niets. Met newSupplierName wordt de crediteur pas bij het boeken aangemaakt. */
@@ -233,6 +280,7 @@ function createBooking(config, client) {
     if (newName && a.supplierId) throw new Error("Kies een bestaande crediteur óf een nieuwe, niet beide.");
     if (!newName && !a.supplierId) throw new Error("Kies een crediteur of geef de naam van de nieuwe crediteur.");
     if (newName.length === 1) throw new Error("De naam van de nieuwe crediteur is te kort.");
+    const details = newName ? supplierDetails(a.newSupplierDetails) : undefined;
     const [existing] = newName
       ? []
       : await get("crm/Accounts", { $filter: `ID eq guid'${guid(a.supplierId)}'`, $select: "ID,Name,IsSupplier" }, a.division);
@@ -338,7 +386,7 @@ function createBooking(config, client) {
       expiresInMinutes: DRAFT_TTL_MS / 60000,
     };
     const drafts = loadDrafts();
-    drafts[draftId] = { division: a.division, payload, newSupplierName: newName || undefined, uploadId: a.uploadId, extraUploadIds, autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
+    drafts[draftId] = { division: a.division, payload, newSupplierName: newName || undefined, newSupplierDetails: details, uploadId: a.uploadId, extraUploadIds, autoEligible: auto.eligible, autoReasons: auto.reasons, preview, expiresAt: Date.now() + DRAFT_TTL_MS };
     saveDrafts(drafts);
     audit({ event: "prepare", by: a.by, division: a.division, draftId, supplier: supplier.Name, invoiceNumber: a.invoiceNumber, gross });
     return preview;
@@ -356,11 +404,13 @@ function createBooking(config, client) {
     }
     // Volgorde naar Exact: eerst de crediteur (de rest verwijst ernaar), dan document en bijlagen, als laatste de boeking.
     if (draft.newSupplierName && !draft.payload.Supplier) {
-      audit({ event: "supplier-start", by, division, draftId, name: draft.newSupplierName });
+      const d = draft.newSupplierDetails ?? {};
+      audit({ event: "supplier-start", by, division, draftId, name: draft.newSupplierName, hasAddress: Boolean(d.AddressLine1 || d.Postcode || d.City), hasIban: Boolean(d.iban) });
       try {
-        const supplier = await ensureSupplier(draft.newSupplierName, division);
+        const supplier = await ensureSupplier(draft.newSupplierName, draft.newSupplierDetails, division);
         draft.payload.Supplier = supplier.id;
         draft.supplierCreated = supplier.created;
+        draft.supplierNotes = supplier.notes;
         saveDrafts(drafts); // bij een nieuwe poging met dit voorbeeld niet nogmaals aanmaken
         audit({ event: "supplier-done", draftId, supplierId: supplier.id, created: supplier.created });
       } catch (err) {
@@ -413,6 +463,7 @@ function createBooking(config, client) {
       supplier: draft.preview.supplier,
       supplierCreated: Boolean(draft.supplierCreated),
       supplierReused: Boolean(draft.newSupplierName) && !draft.supplierCreated, // bestond al, bijvoorbeeld na een eerdere mislukte poging
+      supplierNotes: draft.supplierNotes ?? [],
       totals: draft.preview.totals,
     };
   }
@@ -571,4 +622,4 @@ function registerBookingTools(server, config, client) {
     }
   );
 }
-module.exports = { rows, normalizeName, createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
+module.exports = { rows, normalizeName, validIban, createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
