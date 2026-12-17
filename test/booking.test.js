@@ -285,6 +285,25 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   await nbBooking.prepare(nbInput("Termijn BV", "N15")).then(async (p) => { await nbBooking.commit({ draftId: p.draftId, division: "1" }); });
   assert.equal(entryBody().PaymentCondition, undefined); // zonder keuze niets meesturen
 
+  // Creditnota: negatieve bedragen gaan door, met spiegelbeeldige btw, een melding en nooit automatisch
+  const nbCredit = await nbBooking.prepare({ ...nbInput("Termijn BV", "C1"), totalInclVat: -121, lines: [{ glAccountId: GL, amountExclVat: -100, vatCode: "2" }] });
+  assert.deepEqual(nbCredit.totals, { net: -100, vat: -21, gross: -121 });
+  assert.match(nbCredit.warnings.join(" "), /creditnota/);
+  assert.equal(nbCredit.autoEligible, false);
+  assert.match(nbCredit.autoBlockedBecause.join(" "), /creditnota/);
+  await nbBooking.commit({ draftId: nbCredit.draftId, division: "1" });
+  assert.equal(entryBody().PurchaseEntryLines[0].AmountFC, -100);
+  // Een korting op een gewone factuur: één negatieve regel, het totaal blijft positief
+  const nbDiscount = await nbBooking.prepare({ ...nbInput("Termijn BV", "C2"), totalInclVat: 60.5, lines: [{ glAccountId: GL, amountExclVat: 100, vatCode: "2" }, { glAccountId: GL, amountExclVat: -50, vatCode: "2" }] });
+  assert.deepEqual(nbDiscount.totals, { net: 50, vat: 10.5, gross: 60.5 });
+  assert.doesNotMatch(nbDiscount.warnings.join(" "), /creditnota/);
+  // Een totaal van 0 is geen boeking
+  await assert.rejects(nbBooking.prepare({ ...nbInput("Termijn BV", "C3"), lines: [{ glAccountId: GL, amountExclVat: 100, vatCode: "2" }, { glAccountId: GL, amountExclVat: -100, vatCode: "2" }] }), /totaal van de boeking is 0/);
+  const { vatAmount } = require("../dist/booking.js");
+  assert.equal(vatAmount(-100, 0.21), -21);
+  assert.equal(vatAmount(-3.33, 0.21), -vatAmount(3.33, 0.21)); // afronden is symmetrisch
+  assert.equal(require("../dist/receipts.js").fallbackInvoiceNumber("2026-12-01", -12.1), "CREDIT-20261201-1210");
+
   // Voorbereiding faalt (onbekende btw-code): er wordt niets aangemaakt
   nbOrder = [];
   await assert.rejects(nbBooking.prepare({ ...nbInput("Andere Leverancier", "N3"), lines: [{ glAccountId: GL, amountExclVat: 100, vatCode: "99" }] }), /BTW-code/);

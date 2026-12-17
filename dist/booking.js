@@ -71,7 +71,8 @@ function supplierDetails(raw) {
 const normalizeName = (s) =>
   trim(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\b(b v|n v|v o f|bv|nv|vof)\b/g, " ").replace(/\s+/g, "");
 // Exact geeft BTW-percentages als breuk (0,21 = 21%), niet als 21.
-const vatAmount = (net, rate) => round2(net * rate);
+// Een creditnota (negatief netto) krijgt precies het spiegelbeeld van de btw van de gewone factuur.
+const vatAmount = (net, rate) => Math.sign(net) * round2(Math.abs(net) * rate);
 
 // ---------------------------------------------------------------------------
 // Zuivere logica (getest in test/booking.test.js)
@@ -124,6 +125,7 @@ function analyzeHistory(entries, lines) {
 function autoEligibility(a, draft, truncated = false) {
   const reasons = [];
   if (truncated) reasons.push("historie onvolledig (meer regels dan één pagina)");
+  if (draft.net < 0) reasons.push("creditnota: altijd handmatig bevestigen");
   if (a.count < AUTO_MIN_HISTORY) reasons.push(`slechts ${a.count} eerdere boekingen (minimaal ${AUTO_MIN_HISTORY})`);
   if (a.count && (a.journalShare < 1 || a.journal !== draft.journal)) reasons.push("dagboek wijkt af van eerdere boekingen");
   if (a.count && (a.sigShare < AUTO_MIN_PATTERN_SHARE || a.dominantSig !== draft.sig)) {
@@ -357,6 +359,9 @@ function createBooking(config, client) {
     const net = round2(lines.reduce((s, l) => s + l.net, 0));
     const vat = round2(lines.reduce((s, l) => s + l.vat, 0));
     const gross = round2(net + vat);
+    if (gross === 0) throw new Error("Het totaal van de boeking is 0. Controleer de bedragen.");
+    // Een creditnota is een boeking met negatieve bedragen in een inkoopdagboek; zo kan Exact hem herkennen.
+    if (gross < 0) warnings.push("Dit is een creditnota: de bedragen zijn negatief geboekt in dagboek " + trim(journal.Code) + ". Controleer in Exact of hij als creditnota is vastgelegd.");
     if (a.totalInclVat !== undefined) {
       const diff = round2(gross - a.totalInclVat);
       if (Math.abs(diff) > 0.05) throw new Error(`Berekend totaal ${gross} wijkt ${diff} af van het factuurtotaal ${a.totalInclVat}. Controleer bedragen en BTW-codes.`);
@@ -599,7 +604,7 @@ function registerBookingTools(server, config, client) {
       paymentCondition: z.string().max(20).optional().describe("Code van een betalingsconditie uit cashflow/PaymentConditions; zonder dueDate volgt de vervaldatum eruit."),
       invoiceNumber: z.string().min(1).describe("Factuurnummer van de leverancier (voor dubbelcontrole)."),
       description: z.string().optional().describe("Omschrijving van de boeking."),
-      totalInclVat: z.coerce.number().positive().optional().describe("Factuurtotaal incl. BTW volgens de factuur, voor controle."),
+      totalInclVat: z.coerce.number().refine((n) => n !== 0, "Totaal mag niet 0 zijn.").optional().describe("Factuurtotaal incl. BTW volgens de factuur, voor controle. Negatief bij een creditnota."),
       uploadId: z
         .string()
         .optional()
@@ -608,7 +613,7 @@ function registerBookingTools(server, config, client) {
         .array(
           z.object({
             glAccountId: z.string().describe("ID (GUID) van de grootboekrekening, uit find_gl_account."),
-            amountExclVat: z.coerce.number().positive(),
+            amountExclVat: z.coerce.number().refine((n) => n !== 0, "Bedrag mag niet 0 zijn.").describe("Netto bedrag; negatief bij een creditnota of kortingsregel."),
             vatCode: z.string().describe("BTW-code, uit list_vat_codes."),
             description: z.string().optional(),
           })
