@@ -32,6 +32,17 @@ const round2 = (n) => Math.round(n * 100) / 100;
 const rows = (data) => data?.d?.results ?? (Array.isArray(data?.d) ? data.d : []);
 const strip = ({ __metadata, ...rest }) => rest;
 const trim = (s) => String(s ?? "").trim();
+/**
+ * Vervaldatum volgens een betalingsconditie van Exact: factuurdatum, of bij endOfMonths = n het einde van de
+ * maand n maanden na de factuurmaand (Exacts eigen voorbeeld: 17-01 met 2 geeft 31-03), plus het aantal dagen.
+ */
+function dueDateFor(invoiceDate, days, endOfMonths = 0) {
+  const [y, m, d] = invoiceDate.split("-").map(Number);
+  const base = endOfMonths > 0 ? new Date(Date.UTC(y, m - 1 + endOfMonths + 1, 0)) : new Date(Date.UTC(y, m - 1, d));
+  base.setUTCDate(base.getUTCDate() + days);
+  return base.toISOString().slice(0, 10);
+}
+
 const normalizeIban = (v) => String(v ?? "").replace(/\s+/g, "").toUpperCase();
 /** IBAN-controle: opbouw en controlegetal (mod 97), zodat een verkeerd gelezen nummer niet in Exact belandt. */
 function validIban(value) {
@@ -293,6 +304,15 @@ function createBooking(config, client) {
       throw new Error(`Inkoopdagboek '${a.journal}' niet gevonden of geblokkeerd. Beschikbaar: ${journals.map((j) => trim(j.Code)).join(", ")}`);
     }
 
+    // Betalingsconditie: moet in deze administratie bestaan; zonder vervaldatum op de factuur volgt die uit de conditie.
+    let condition;
+    if (trim(a.paymentCondition)) {
+      const conditions = await get("cashflow/PaymentConditions", { $select: "Code,Description,PaymentDays,PaymentEndOfMonths" }, a.division);
+      condition = conditions.find((c) => trim(c.Code) === trim(a.paymentCondition));
+      if (!condition) throw new Error(`Betalingsconditie '${a.paymentCondition}' bestaat niet in deze administratie.`);
+    }
+    const dueDate = a.dueDate ?? (condition && Number.isInteger(condition.PaymentDays) ? dueDateFor(a.invoiceDate, condition.PaymentDays, condition.PaymentEndOfMonths ?? 0) : undefined);
+
     const dup = newName ? undefined : await findDuplicate(a.supplierId, a.invoiceNumber, a.division);
     if (dup) throw new Error(`Factuur ${a.invoiceNumber} van ${supplier.Name} is al geboekt (boekstuk ${dup.EntryNumber}).`);
 
@@ -355,7 +375,8 @@ function createBooking(config, client) {
       Journal: journal.Code,
       Supplier: a.supplierId,
       EntryDate: `${a.invoiceDate}T00:00:00`,
-      ...(a.dueDate && { DueDate: `${a.dueDate}T00:00:00` }),
+      ...(dueDate && { DueDate: `${dueDate}T00:00:00` }),
+      ...(condition && { PaymentCondition: condition.Code }),
       Description: description,
       YourRef: a.invoiceNumber,
       PurchaseEntryLines: lines.map((l) => ({
@@ -375,7 +396,8 @@ function createBooking(config, client) {
       journal: `${trim(journal.Code)} ${journal.Description}`,
       invoiceNumber: a.invoiceNumber,
       invoiceDate: a.invoiceDate,
-      dueDate: a.dueDate ?? null,
+      dueDate: dueDate ?? null,
+      paymentCondition: condition ? `${trim(condition.Code)} ${condition.Description}` : null,
       lines: lines.map((l) => ({ gl: `${l.glCode} ${l.glDescription}`, net: l.net, vat: l.charged ? `${l.vatPct}% verlegd` : `${l.vatPct}% = ${l.vat}` })),
       totals: { net, vat, gross },
       attachment,
@@ -574,6 +596,7 @@ function registerBookingTools(server, config, client) {
       journal: z.string().describe("Inkoopdagboek-code, uit list_journals."),
       invoiceDate: z.string().regex(DATE).describe("Factuurdatum, YYYY-MM-DD."),
       dueDate: z.string().regex(DATE).optional().describe("Vervaldatum, YYYY-MM-DD."),
+      paymentCondition: z.string().max(20).optional().describe("Code van een betalingsconditie uit cashflow/PaymentConditions; zonder dueDate volgt de vervaldatum eruit."),
       invoiceNumber: z.string().min(1).describe("Factuurnummer van de leverancier (voor dubbelcontrole)."),
       description: z.string().optional().describe("Omschrijving van de boeking."),
       totalInclVat: z.coerce.number().positive().optional().describe("Factuurtotaal incl. BTW volgens de factuur, voor controle."),
@@ -622,4 +645,4 @@ function registerBookingTools(server, config, client) {
     }
   );
 }
-module.exports = { rows, normalizeName, validIban, createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };
+module.exports = { rows, normalizeName, validIban, dueDateFor, createBooking, registerBookingTools, analyzeHistory, autoEligibility, signature, vatAmount };

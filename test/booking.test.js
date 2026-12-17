@@ -205,6 +205,7 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
         "financial/Journals": [{ Code: "60", Description: "Inkoop", IsBlocked: false }],
         "financial/GLAccounts": [{ ID: GL, Code: "4000", Description: "Kosten", BalanceType: "W" }],
         "vat/VATCodes": [{ Code: "2", Percentage: 0.21, Type: "E", IsBlocked: false, Charged: false }],
+        "cashflow/PaymentConditions": [{ Code: "14", Description: "14 dagen", PaymentDays: 14, PaymentEndOfMonths: 0 }, { Code: "30", Description: "30 dagen", PaymentDays: 30, PaymentEndOfMonths: 0 }],
       }[resource];
       return { d: { results: data ?? [] } };
     },
@@ -269,6 +270,21 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   assert.equal(nbOrder.includes("crm/Accounts") || nbOrder.includes("crm/BankAccounts"), false);
   assert.match(nbExisting.supplierNotes.join(" "), /niet gewijzigd/);
 
+  // Betalingsconditie: zonder vervaldatum volgt die uit de conditie; een eigen vervaldatum gaat voor
+  const entryBody = () => nbBodies.filter((b) => b.resource === "purchaseentry/PurchaseEntries").pop().body;
+  const nbTerm = await nbBooking.prepare({ ...nbInput("Termijn BV", "N12"), paymentCondition: "30" });
+  assert.equal(nbTerm.dueDate, "2027-01-01"); // 2 december + 30 dagen
+  assert.match(nbTerm.paymentCondition, /30 dagen/);
+  await nbBooking.commit({ draftId: nbTerm.draftId, division: "1" });
+  assert.equal(entryBody().PaymentCondition, "30");
+  assert.equal(entryBody().DueDate, "2027-01-01T00:00:00");
+  const nbOwnDue = await nbBooking.prepare({ ...nbInput("Termijn BV", "N13"), paymentCondition: "30", dueDate: "2026-12-20" });
+  await nbBooking.commit({ draftId: nbOwnDue.draftId, division: "1" });
+  assert.equal(entryBody().DueDate, "2026-12-20T00:00:00");
+  await assert.rejects(nbBooking.prepare({ ...nbInput("Termijn BV", "N14"), paymentCondition: "99" }), /Betalingsconditie '99' bestaat niet/);
+  await nbBooking.prepare(nbInput("Termijn BV", "N15")).then(async (p) => { await nbBooking.commit({ draftId: p.draftId, division: "1" }); });
+  assert.equal(entryBody().PaymentCondition, undefined); // zonder keuze niets meesturen
+
   // Voorbereiding faalt (onbekende btw-code): er wordt niets aangemaakt
   nbOrder = [];
   await assert.rejects(nbBooking.prepare({ ...nbInput("Andere Leverancier", "N3"), lines: [{ glAccountId: GL, amountExclVat: 100, vatCode: "99" }] }), /BTW-code/);
@@ -288,7 +304,36 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
 
   // IBAN-controle en gegevens van de verkoper uit de factuur
   const { validIban } = require("../dist/booking.js");
-  const { vendorDetails } = require("../dist/receipts.js");
+  const { vendorDetails, paymentTerm, matchPaymentCondition, choosePaymentCondition } = require("../dist/receipts.js");
+  const { dueDateFor } = require("../dist/booking.js");
+  assert.equal(dueDateFor("2026-12-02", 30), "2027-01-01");
+  assert.equal(dueDateFor("2026-01-17", 15, 2), "2026-04-15"); // voorbeeld uit de Exact-documentatie
+  assert.equal(dueDateFor("2026-12-31", 0), "2026-12-31");
+  const cond = (code, days, extra = {}) => ({ code, description: `${days} dagen ${code}`, days, endOfMonths: 0, discountPercent: 0, discountDays: 0, method: "B", ...extra });
+  const t = (days, extra = {}) => ({ text: `${days} dagen`, days, endOfMonth: false, discountPercent: 0, discountDays: 0, collection: false, ...extra });
+  const list = [cond("14", 14), cond("30", 30), cond("30I", 30, { method: "I" }), cond("30E", 30, { endOfMonths: 1 }), cond("8K", 30, { discountPercent: 0.02, discountDays: 8 })];
+  assert.deepEqual(matchPaymentCondition(list, t(14)).map((c) => c.code), ["14"]);
+  assert.deepEqual(matchPaymentCondition(list, t(30)).map((c) => c.code), ["30"]); // gewoon boven incasso
+  assert.deepEqual(matchPaymentCondition(list, t(30, { collection: true })).map((c) => c.code), ["30I"]);
+  assert.deepEqual(matchPaymentCondition(list, t(30, { endOfMonth: true })).map((c) => c.code), ["30E"]);
+  assert.deepEqual(matchPaymentCondition(list, t(30, { discountPercent: 2, discountDays: 8 })).map((c) => c.code), ["8K"]); // 0,02 en 2 zijn allebei 2%
+  assert.deepEqual(matchPaymentCondition(list, t(45)), []);
+  assert.deepEqual(matchPaymentCondition(list, null), []);
+  assert.equal(choosePaymentCondition(list, t(14), "30").code, "14"); // de factuur gaat voor de standaard
+  assert.match(choosePaymentCondition(list, t(14), "30").reason, /14 dagen/);
+  assert.equal(choosePaymentCondition(list, t(45), "30").code, ""); // genoemde termijn zonder passende conditie: gebruiker kiest
+  assert.match(choosePaymentCondition(list, t(45), "30").reason, /geen betalingsconditie/);
+  assert.equal(choosePaymentCondition(list, null, "30").code, "30"); // geen termijn op de factuur: standaard van de crediteur
+  assert.equal(choosePaymentCondition(list, null, "").code, "");
+  const twin = [cond("14", 14), cond("14B", 14)];
+  assert.equal(choosePaymentCondition(twin, t(14), "").code, ""); // twee gelijke: niet voor de gebruiker kiezen
+  assert.match(choosePaymentCondition(twin, t(14), "").reason, /meerdere/);
+  assert.equal(choosePaymentCondition(twin, t(14), "14B").code, "14B"); // tenzij de standaard van de crediteur er één van is
+  assert.equal(paymentTerm({ paymentTermDays: 14, paymentTermText: "binnen 14 dagen" }, "", "").days, 14);
+  assert.equal(paymentTerm({ paymentTermDays: 0 }, "2026-12-01", "2026-12-31").days, 0); // direct betalen is een termijn
+  assert.deepEqual([paymentTerm({ paymentTermDays: -1 }, "2026-12-01", "2026-12-31").days, paymentTerm({ paymentTermDays: -1 }, "2026-12-01", "2026-12-31").text], [30, "vervaldatum 2026-12-31"]);
+  assert.equal(paymentTerm({ paymentTermDays: -1 }, "2026-12-01", ""), null);
+  assert.equal(paymentTerm({ paymentTermDays: -1 }, "2026-12-01", "2025-01-01"), null); // vervaldatum voor factuurdatum: niet bruikbaar
   assert.equal(validIban("NL91ABNA0417164300"), true);
   assert.equal(validIban("nl91 abna 0417 1643 00"), true);
   assert.equal(validIban("GB82 WEST 1234 5698 7654 32"), true);
@@ -322,8 +367,15 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   const VENDOR_ID = "44444444-4444-4444-4444-444444444444";
   const readClient = {
     getDivision: async () => "1",
-    async request(method, resource) {
+    async request(method, resource, { query } = {}) {
+      const filter = String(query?.$filter ?? "");
+      if (resource === "crm/BankAccounts") return { d: filter.includes(PRIVATE_ID) ? [{ ID: "b1" }] : [] }; // alleen de privécrediteur heeft een bankrekening
+      if (resource === "crm/Accounts" && filter.startsWith("ID eq")) {
+        const all = [{ ID: PRIVATE_ID, Name: "Johan Land (privé)" }, { ID: VENDOR_ID, Name: "Anthropic Ireland", PaymentConditionPurchase: "30" }];
+        return { d: all.filter((a) => filter.includes(a.ID)) };
+      }
       const data = {
+        "cashflow/PaymentConditions": [{ Code: "14", Description: "14 dagen", PaymentDays: 14, PaymentEndOfMonths: 0 }, { Code: "30", Description: "30 dagen", PaymentDays: 30, PaymentEndOfMonths: 0 }],
         "system/Divisions": [
           { Code: 1, Description: "GBL B.V.", VATNumber: "NL815478069B01", ChamberOfCommerceNumber: "05073392" },
           { Code: 2, Description: "Holding B.V.", VATNumber: "NL000000000B01", ChamberOfCommerceNumber: "05080427" },
@@ -347,7 +399,8 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
       : { vendorName: "Anthropic Ireland, Limited", invoiceNumber: "INV-1", invoiceDate: "2026-12-01", dueDate: "", totalInclVat: 121,
           lines: [{ description: "Abonnement", amountExclVat: 100, glCode: "4000", vatCode: "2" }],
           documentKind: "factuur", paymentCue: "kaart", paymentEvidence: "Visa 4242", remarks: "",
-          vendorAddress: "Marsweg 40", vendorPostcode: "8013 PD", vendorCity: "Zwolle", vendorCountry: "NL", vendorIban: "NL91 ABNA 0417 1643 00" };
+          vendorAddress: "Marsweg 40", vendorPostcode: "8013 PD", vendorCity: "Zwolle", vendorCountry: "NL", vendorIban: "NL91 ABNA 0417 1643 00",
+          paymentTermText: "Betaling binnen 14 dagen", paymentTermDays: 14, paymentTermEndOfMonth: false, paymentTermDiscountPercent: 0, paymentTermDiscountDays: 0, paymentTermCollection: false };
     return new Response(JSON.stringify({ stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(out) }] }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const app = express();
@@ -364,6 +417,14 @@ assert.deepEqual(bumpHabit({ counts: { Contant: 1 }, last: "Contant" }, "Eigen r
   assert.equal(auto.supplierId, VENDOR_ID);
   assert.equal(auto.divisions.length, 2);
   assert.deepEqual(auto.vendorDetails, { addressLine1: "Marsweg 40", postcode: "8013 PD", city: "Zwolle", country: "NL", iban: "NL91ABNA0417164300" });
+  assert.equal(auto.paymentCondition, "14"); // de factuur noemt 14 dagen, de standaard van de crediteur (30) wijkt daarvoor
+  assert.deepEqual(auto.paymentConditions.map((c) => c.code), ["14", "30"]);
+  assert.match(auto.detection.paymentCondition, /14 dagen/);
+  assert.equal(auto.supplierHasBank, false); // deze crediteur heeft nog geen bankrekening in Exact
+  const getJson = (p) => realFetch(`http://127.0.0.1:${server.address().port}${p}`, { headers: { Authorization: "Bearer x" } }).then((r) => r.json());
+  assert.deepEqual(await getJson(`/api/supplier-info?division=1&supplierId=${VENDOR_ID}`), { hasBank: false, paymentCondition: "30" });
+  assert.deepEqual(await getJson(`/api/supplier-info?division=1&supplierId=${PRIVATE_ID}`), { hasBank: true, paymentCondition: "" });
+  assert.deepEqual(await getJson("/api/supplier-info?division=1&supplierId=geen-guid"), { hasBank: false, paymentCondition: "" }); // geen vrije tekst in een filter
   const eigen = await post(`division=1&paidVia=${encodeURIComponent("Eigen rekening")}&uploadId=${auto.uploadId}`);
   assert.equal(eigen.paidVia, "Eigen rekening");
   assert.equal(eigen.supplierId, PRIVATE_ID); // privé betaald: crediteur is de privérekening

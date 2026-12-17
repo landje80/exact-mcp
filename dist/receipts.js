@@ -61,6 +61,67 @@ function choosePaidVia({ habit, receipt }) {
     : { value: "Zakelijke rekening", reason: "Een factuur met betaaltermijn, meestal van de zakelijke rekening. Een gok: controleer dit." };
 }
 
+/** De betaaltermijn van de factuur; zonder vermelde termijn volgt hij uit factuurdatum en vervaldatum. */
+function paymentTerm(receipt, invoiceDate, dueDate) {
+  const base = {
+    text: trim(receipt.paymentTermText),
+    endOfMonth: Boolean(receipt.paymentTermEndOfMonth),
+    discountPercent: Number(receipt.paymentTermDiscountPercent) || 0,
+    discountDays: Number(receipt.paymentTermDiscountDays) || 0,
+    collection: Boolean(receipt.paymentTermCollection),
+  };
+  if (Number.isInteger(receipt.paymentTermDays) && receipt.paymentTermDays >= 0) return { ...base, days: receipt.paymentTermDays };
+  if (invoiceDate && dueDate) {
+    const days = Math.round((Date.parse(dueDate) - Date.parse(invoiceDate)) / 86400000);
+    if (days >= 0 && days <= 365) return { ...base, endOfMonth: false, days, text: base.text || `vervaldatum ${dueDate}` };
+  }
+  return null;
+}
+
+/**
+ * Welke betalingsconditie(s) van Exact passen bij de termijn? Dagen, einde maand en korting moeten kloppen;
+ * incasso of niet beslist als er meer overblijven. Meer dan één beste: de aanroeper kiest dan niet voor de gebruiker.
+ */
+function matchPaymentCondition(conditions, term) {
+  if (!term) return [];
+  const fits = conditions.filter((c) => {
+    const raw = Number(c.discountPercent) || 0;
+    // Exact beschrijft dit veld niet als breuk of als percentage: 2 en 0,02 gelden allebei als 2%.
+    const discountOk = term.discountPercent > 0
+      ? [raw, raw * 100].some((p) => Math.abs(p - term.discountPercent) < 0.01) && (c.discountDays || 0) === term.discountDays
+      : !(raw > 0);
+    return (c.days || 0) === term.days && (c.endOfMonths > 0) === term.endOfMonth && discountOk;
+  });
+  const score = (c) => ((c.method === "I") === term.collection ? 1 : 0);
+  const best = Math.max(0, ...fits.map(score));
+  return fits.filter((c) => score(c) === best);
+}
+
+/**
+ * Kies de betalingsconditie: wat de factuur noemt gaat voor, anders de standaard van de crediteur.
+ * Past er meer dan één of geen enkele bij een genoemde termijn, dan blijft het leeg en kiest de gebruiker.
+ */
+function choosePaymentCondition(conditions, term, supplierDefault) {
+  const label = (c) => `${c.code} ${c.description}`.trim();
+  const byCode = (code) => conditions.find((c) => c.code === trim(code));
+  if (!term) {
+    const std = byCode(supplierDefault);
+    return std
+      ? { code: std.code, reason: `De factuur noemt geen betaaltermijn; de standaard van de crediteur is gebruikt: ${label(std)}.` }
+      : { code: "", reason: "De factuur noemt geen betaaltermijn en de crediteur heeft geen standaard." };
+  }
+  const hits = matchPaymentCondition(conditions, term);
+  const std = hits.find((c) => c.code === trim(supplierDefault));
+  const pick = std ?? (hits.length === 1 ? hits[0] : undefined);
+  if (pick) return { code: pick.code, reason: `Factuur: "${term.text}". Gevonden in Exact: ${label(pick)}.` };
+  return {
+    code: "",
+    reason: hits.length
+      ? `Factuur: "${term.text}". Er passen meerdere condities in Exact (${hits.map(label).join("; ")}): kies er zelf een.`
+      : `Factuur: "${term.text}". Daar is geen betalingsconditie voor in Exact: kies zelf of laat leeg.`,
+  };
+}
+
 /** Gegevens van de verkoper voor een eventuele nieuwe crediteur; een IBAN dat niet klopt wordt weggelaten. */
 function vendorDetails(receipt) {
   const country = trim(receipt.vendorCountry).toUpperCase();
@@ -132,6 +193,7 @@ const SYSTEM = `Je leest Nederlandse bonnen en inkoopfacturen uit voor de boekho
 - documentKind: "factuur" bij een factuur met betaaltermijn of factuurnummer, "kassabon" bij een kassabon of betaalbewijs van een directe aankoop.
 - paymentCue: alleen als het document zelf zegt hoe er betaald is: "contant" (contant betaald), "kaart" (betaald met een bank- of creditcard, ook online), "bank" (te betalen of betaald via overschrijving, incasso of iDEAL). Anders "onbekend". Raad niet. paymentEvidence: kort wat je zag (bijvoorbeeld "Mastercard 4242"), anders lege tekst.
 - vendorAddress (straat en huisnummer), vendorPostcode, vendorCity, vendorCountry (tweeletterige landcode, bijvoorbeeld NL) en vendorIban zijn gegevens van de verkoper (de afzender), niet van de koper of het afleveradres. Staan er meerdere IBAN's, neem dan het rekeningnummer waarop betaald moet worden. Ontbreekt iets: lege tekst. Raad niet.
+- Betaaltermijn: paymentTermText is letterlijk wat de factuur over betalen zegt (bijvoorbeeld "Betaling binnen 14 dagen"), anders lege tekst. paymentTermDays is het aantal dagen als geheel getal: 0 bij direct, per omgaande of al betaald; -1 als er geen termijn vermeld staat (alleen een vervaldatum is geen termijn). paymentTermEndOfMonth is true bij "dagen na einde maand". Bij een kortingsregeling (bijvoorbeeld "2% korting bij betaling binnen 8 dagen, anders 30 dagen") is paymentTermDays de gewone termijn (30), paymentTermDiscountPercent de korting (2) en paymentTermDiscountDays de kortingstermijn (8); anders 0. paymentTermCollection is true bij automatische incasso.
 - Is iets onbekend of onleesbaar: lege tekst of 0, en leg het uit in remarks (Nederlands, kort).`;
 
 const str = { type: "string" };
@@ -152,6 +214,12 @@ const SCHEMA = object({
   vendorCity: str,
   vendorCountry: str,
   vendorIban: str,
+  paymentTermText: str,
+  paymentTermDays: num,
+  paymentTermEndOfMonth: { type: "boolean" },
+  paymentTermDiscountPercent: num,
+  paymentTermDiscountDays: num,
+  paymentTermCollection: { type: "boolean" },
   remarks: str,
 });
 
@@ -200,6 +268,7 @@ const bookSchema = z.object({
   journal: z.string(),
   invoiceDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  paymentCondition: z.string().max(20).optional(),
   invoiceNumber: z.string().min(1),
   description: z.string().max(200).optional(),
   totalInclVat: z.number().positive(),
@@ -308,6 +377,23 @@ function registerReceiptRoutes(app, config, client) {
     return { code: d.code, reason: `Je boekte ${trim(vendorName)} eerder bij ${d.name} (${best}x).` };
   };
 
+  const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  // Wat Exact van een bestaande crediteur weet: heeft hij een bankrekening, en wat is zijn standaard betalingsconditie?
+  const supplierInfo = async (supplierId, division) => {
+    if (!GUID.test(supplierId)) return { hasBank: false, paymentCondition: "" };
+    const [banks, accounts] = await Promise.all([
+      booking.get("crm/BankAccounts", { $filter: `Account eq guid'${supplierId}'`, $select: "ID", $top: 1 }, division),
+      booking.get("crm/Accounts", { $filter: `ID eq guid'${supplierId}'`, $select: "ID,PaymentConditionPurchase" }, division),
+    ]);
+    return { hasBank: banks.length > 0, paymentCondition: trim(accounts[0]?.PaymentConditionPurchase) };
+  };
+
+  router.get(
+    "/supplier-info",
+    handle(async (req) => supplierInfo(trim(req.query.supplierId), divisionOf(req.query.division)))
+  );
+
   // Het uitlezen duurt even; bij wisselen van bedrijf of betaalwijze niet opnieuw.
   const extractions = new Map();
 
@@ -340,12 +426,28 @@ function registerReceiptRoutes(app, config, client) {
       const divisionInfo = divisions.find((d) => d.code === division);
       if (!divisionInfo) throw new Error("Onbekend bedrijf.");
 
-      const [accounts, vats, journals, creditors] = await Promise.all([
+      const [accounts, vats, journals, creditors, rawConditions] = await Promise.all([
         booking.getAll("bulk/Financial/GLAccounts", { $select: "ID,Code,Description,BalanceType" }, division),
         booking.get("vat/VATCodes", { $filter: "IsBlocked eq false", $select: "Code,Description,Percentage,Type,VATTransactionType,Charged" }, division),
         booking.get("financial/Journals", { $filter: "Type eq 22", $select: "Code,Description,IsBlocked" }, division),
         booking.getAll("crm/Accounts", { $filter: "IsSupplier eq true", $select: "ID,Name", $orderby: "Name" }, division),
+        // Betalingscondities zijn een extraatje: lukt het ophalen niet, dan gaat het voorstel gewoon door zonder.
+        booking
+          .getAll("cashflow/PaymentConditions", { $select: "Code,Description,PaymentDays,PaymentEndOfMonths,DiscountPercentage,DiscountPaymentDays,PaymentMethod", $orderby: "Code" }, division)
+          .catch((err) => {
+            console.error("bonnetjes-api: betalingscondities niet opgehaald:", err.message);
+            return [];
+          }),
       ]);
+      const conditions = rawConditions.map((c) => ({
+        code: trim(c.Code),
+        description: trim(c.Description),
+        days: c.PaymentDays,
+        endOfMonths: c.PaymentEndOfMonths,
+        discountPercent: c.DiscountPercentage,
+        discountDays: c.DiscountPaymentDays,
+        method: c.PaymentMethod,
+      }));
       // Alle rekeningen voor de keuzelijst; balansrekeningen (B) krijgen in de app een melding.
       const glAccounts = accounts
         .filter((a) => a.BalanceType === "W" || a.BalanceType === "B")
@@ -396,6 +498,14 @@ function registerReceiptRoutes(app, config, client) {
       }
 
       const invoiceDate = /^\d{4}-\d{2}-\d{2}$/.test(receipt.invoiceDate) ? receipt.invoiceDate : "";
+      const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(receipt.dueDate) ? receipt.dueDate : "";
+
+      // Bankrekening: op de factuur, anders bij de crediteur in Exact; ontbreekt beide, dan een melding.
+      const known = supplierId ? await supplierInfo(supplierId, division).catch(() => ({ hasBank: false, paymentCondition: "" })) : { hasBank: false, paymentCondition: "" };
+      const vendor = vendorDetails(receipt);
+      const term = paymentTerm(receipt, invoiceDate, dueDate);
+      const condition = conditions.length ? choosePaymentCondition(conditions, term, known.paymentCondition) : { code: "", reason: "" };
+      if (conditions.length) detection.paymentCondition = condition.reason;
       return {
         uploadId: upload.uploadId,
         division,
@@ -408,14 +518,17 @@ function registerReceiptRoutes(app, config, client) {
         suppliers,
         supplierId,
         suggestNewSupplier: !supplierId && looksNew(suppliers, isPrivate, receipt.vendorName),
-        vendorDetails: vendorDetails(receipt),
+        vendorDetails: vendor,
+        supplierHasBank: known.hasBank,
+        paymentConditions: conditions.map(({ code, description }) => ({ code, description })),
+        paymentCondition: condition.code,
         journals: journalList,
         journal,
         glAccounts,
         vatCodes,
         invoiceNumber: trim(receipt.invoiceNumber) || fallbackInvoiceNumber(invoiceDate, receipt.totalInclVat),
         invoiceDate,
-        dueDate: /^\d{4}-\d{2}-\d{2}$/.test(receipt.dueDate) ? receipt.dueDate : "",
+        dueDate,
         totalInclVat: round2(receipt.totalInclVat),
         lines,
       };
@@ -455,4 +568,4 @@ function registerReceiptRoutes(app, config, client) {
   app.use("/api", router);
 }
 
-module.exports = { registerReceiptRoutes, fallbackInvoiceNumber, supplierSearchTerm, matchSupplier, looksNew, vendorDetails, applyHistory, normalizeName, matchDivision, choosePaidVia, bumpHabit };
+module.exports = { registerReceiptRoutes, fallbackInvoiceNumber, supplierSearchTerm, matchSupplier, looksNew, vendorDetails, paymentTerm, matchPaymentCondition, choosePaymentCondition, applyHistory, normalizeName, matchDivision, choosePaidVia, bumpHabit };
