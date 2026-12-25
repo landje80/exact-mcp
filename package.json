@@ -10,7 +10,7 @@
     "login": "node dist/login.js",
     "start": "node dist/index.js",
     "start:http": "node dist/httpApp.js",
-    "test": "node test/booking.test.js"
+    "test": "node test/booking.test.js && node test/journal.test.js && node test/journal-flow.test.js && node test/connector-auth.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

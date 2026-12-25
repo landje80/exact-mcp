@@ -320,3 +320,46 @@ met Claude en een voorstel maken) en `POST /api/book` (boeken met bijlage).
   deze routes uit.
 - De app kiest per boeking de administratie; de actieve administratie van
   Copilot verandert niet.
+
+## Koppelen aan Claude (custom connector)
+
+Claude praat met `https://mcp.juvion.nl/mcp`. Twee manieren:
+
+**A. Met de API-sleutel (als je organisatie "Request headers" ziet).** In Claude:
+Connectors → Add custom connector → URL `https://mcp.juvion.nl/mcp` → Authentication
+**No sign-in** → Request headers: `x-api-key` = je `MCP_API_KEY`. Deze functie is in beta en
+nog niet overal zichtbaar.
+
+**B. Met inloggen via Microsoft (werkt altijd).** De server is zelf de OAuth-server voor
+Claude (`dist/connectorAuth.js`); inloggen gaat via de bestaande Entra-app en alleen
+`ALLOWED_USERS` komt erin. Claude krijgt een eigen token van 1 uur (refresh 30 dagen,
+roterend); Entra-tokens verlaten de server niet. Tokens staan alleen als hash in
+`connector-auth.json` (rechten 600, naast `tokens.json`).
+
+1. Entra-app `ENTRA_CLIENT_ID` → Authentication → **Add a platform → Web** → redirect URI
+   `https://mcp.juvion.nl/connector/callback`. (De SPA-redirect van de bonnetjes-app blijft.)
+2. Certificates & secrets → **New client secret** → waarde in `ENTRA_CLIENT_SECRET`.
+3. Zet `CONNECTOR_PUBLIC_URL=https://mcp.juvion.nl` en herstart.
+4. In Claude: Add custom connector → URL `https://mcp.juvion.nl/mcp` → laat de gedetecteerde
+   OAuth-instellingen staan → Connect → log in met je Microsoft-account.
+
+Controle: `https://mcp.juvion.nl/.well-known/oauth-authorization-server` geeft JSON.
+`X-API-Key` blijft werken voor Copilot Studio en flows. Iemand uit `ALLOWED_USERS` halen
+trekt zijn toegang direct in.
+
+## Memoriaal / loonjournaalpost
+
+Tools: `suggest_journal_entry`, `prepare_journal_entry` (boekt niets) en
+`commit_journal_entry` (boekt, alleen met `ALLOW_WRITE=true`), via
+`generaljournalentry/GeneralJournalEntries`.
+
+- Dagboek moet een memoriaal zijn (type 90). Debet en credit zijn positieve bedragen.
+- `prepare` controleert grootboekrekeningen, evenwicht op de cent, het totaal van het
+  loonjournaal (`expectedTotal`) en dubbele referenties (`reference`, bv. `Loon 2026-12`,
+  staat voor elke regelomschrijving).
+- `commit(auto:true)` mag pas als hetzelfde sjabloon (bv. `loon`) in die administratie al
+  3 keer via deze server is geboekt met dezelfde rekeningen aan dezelfde kant en het
+  totaal tussen 0,8x en 1,25x de mediaan ligt. Bonusmaanden, eindafrekeningen en nieuwe
+  looncomponenten komen dus altijd bij een mens.
+- Historie in `journal-history.json`, concepten in `journal-drafts.json`, alles in `audit.log`
+  (met wie het deed: e-mailadres bij OAuth, `api-key` bij de sleutel).

@@ -6,7 +6,7 @@ COPY app.js ./
 COPY dist ./dist
 COPY test ./test
 # Een mislukte test stopt de build, dus die versie komt niet live.
-RUN node test/booking.test.js
+RUN node test/booking.test.js && node test/journal.test.js && node test/journal-flow.test.js && node test/connector-auth.test.js
 # tokens, concepten, auditlog en uploads: koppel hier een blijvend volume
 RUN mkdir /data && chown node:node /data
 USER node
