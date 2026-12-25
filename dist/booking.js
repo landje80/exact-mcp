@@ -497,7 +497,7 @@ function createBooking(config, client) {
 
   return { get, getAll, history, prepare, commit, assertDivision };
 }
-function registerBookingTools(server, config, client) {
+function registerBookingTools(server, config, client, ctx = {}) {
   const { get, history, prepare, commit, assertDivision } = createBooking(config, client);
 
   // ------------------------- opzoektools (alleen lezen) -------------------------
@@ -623,7 +623,7 @@ function registerBookingTools(server, config, client) {
     async (a) => {
       try {
         await assertDivision(a.division);
-        return ok(await prepare(a));
+        return ok(await prepare({ ...a, by: ctx.user }));
       } catch (err) {
         return fail(err);
       }
@@ -643,7 +643,7 @@ function registerBookingTools(server, config, client) {
     async ({ draftId, division, auto }) => {
       try {
         await assertDivision(division);
-        return ok(await commit({ draftId, division, auto }));
+        return ok(await commit({ draftId, division, auto, by: ctx.user }));
       } catch (err) {
         return fail(err);
       }

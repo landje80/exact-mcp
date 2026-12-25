@@ -10,6 +10,7 @@ const { buildAuthorizationUrl, exchangeCodeForTokens } = require("./exactAuth.js
 const { writeTokens } = require("./tokenStore.js");
 const { saveUpload, MAX_BYTES, UPLOAD_PAGE } = require("./uploads.js");
 const { registerReceiptRoutes } = require("./receipts.js");
+const { registerConnectorAuth } = require("./connectorAuth.js");
 
 /**
  * HTTP-variant van de MCP server, bedoeld om 24/7 te draaien (bv. via Plesk
@@ -22,13 +23,19 @@ const { registerReceiptRoutes } = require("./receipts.js");
  *   GET  /oauth/callback - vangt de OAuth-callback van Exact op
  *   POST /mcp            - het eigenlijke MCP endpoint (beschermd met MCP_API_KEY)
  *   GET  /health         - simpele statuscheck, geen gevoelige info
+ *   OAuth voor Claude (connectorAuth.js): /.well-known/*, /register, /authorize, /token
  */
 
 const config = loadConfig();
 const client = new ExactClient(config);
 
 const app = express();
+// Achter Coolify/Plesk staat een proxy; zo kloppen protocol en IP in de logs.
+app.set("trust proxy", 1);
 app.use(express.json());
+
+// OAuth-login voor Claude; staat uit (en X-API-Key werkt gewoon) zolang de variabelen ontbreken.
+const connectorAuth = registerConnectorAuth(app, config);
 
 // ---------------------------------------------------------------------------
 // OAuth setup routes — alleen bedoeld voor de beheerder, eenmalig (of na het
@@ -116,21 +123,33 @@ app.get("/keepalive", requireSetupKey, async (_req, res) => {
 // bereikbaar zodra het domein live staat.
 // ---------------------------------------------------------------------------
 
+const sameSecret = (a, b) => {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const x = crypto.createHash("sha256").update(a).digest();
+  const y = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(x, y);
+};
+
+/** Toegang met de API-sleutel (Copilot Studio, flows) of met een OAuth-token (Claude). */
 function requireApiKey(req, res, next) {
-  if (!config.mcpApiKey) {
+  const user = connectorAuth.authenticate(req);
+  if (user) {
+    req.user = user;
+    return next();
+  }
+  const authHeader = req.header("authorization") || "";
+  const bearerKey = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : undefined;
+  if (config.mcpApiKey && (sameSecret(req.header("x-api-key"), config.mcpApiKey) || sameSecret(bearerKey, config.mcpApiKey))) {
+    req.user = "api-key";
+    return next();
+  }
+  if (!config.mcpApiKey && !connectorAuth.enabled) {
     res.status(503).json({ error: "MCP_API_KEY is niet ingesteld op de server." });
     return;
   }
-
-  const headerKey = req.header("x-api-key");
-  const authHeader = req.header("authorization") || "";
-  const bearerKey = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : undefined;
-
-  if (headerKey !== config.mcpApiKey && bearerKey !== config.mcpApiKey) {
-    res.status(401).json({ error: "Unauthorized" });
-    return;
-  }
-  next();
+  // De WWW-Authenticate-header vertelt Claude waar het moet inloggen.
+  res.set("WWW-Authenticate", connectorAuth.challenge());
+  res.status(401).json({ error: "Unauthorized" });
 }
 
 app.post("/mcp", requireApiKey, async (req, res) => {
@@ -138,7 +157,7 @@ app.post("/mcp", requireApiKey, async (req, res) => {
   // tools zijn zelf stateless (ze proxy'en gewoon naar Exact Online), dus
   // sessies bijhouden tussen requests heeft hier geen toegevoegde waarde.
   try {
-    const requestServer = buildMcpServer(config, client);
+    const requestServer = buildMcpServer(config, client, { user: req.user });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
     res.on("close", () => {

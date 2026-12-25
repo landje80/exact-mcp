@@ -3,6 +3,7 @@
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { z } = require("zod");
 const { registerBookingTools } = require("./booking.js");
+const { registerJournalTools } = require("./journal.js");
 
 function toResult(data) {
   return {
@@ -40,7 +41,7 @@ function buildListQuery(args) {
  * Wordt zowel door de lokale stdio-server (index.js) als de HTTP-server
  * (httpApp.js, voor Copilot Studio) gebruikt — één plek voor alle tools.
  */
-function buildMcpServer(config, client) {
+function buildMcpServer(config, client, ctx = {}) {
   const server = new McpServer({
     name: "exact-online-mcp",
     version: "0.1.0",
@@ -242,7 +243,8 @@ function buildMcpServer(config, client) {
     );
   }
 
-  registerBookingTools(server, config, client);
+  registerBookingTools(server, config, client, ctx);
+  registerJournalTools(server, config, client, ctx);
 
   return server;
 }
